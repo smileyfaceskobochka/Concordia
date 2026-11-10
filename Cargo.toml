@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.dependencies]
+basis = { path = "crates/basis" }
+petra = { path = "crates/petra" }
+machina = { path = "crates/machina" }
+lumen = { path = "crates/lumen" }
+forma = { path = "crates/forma" }
+vista = { path = "crates/vista" }
+scaena = { path = "crates/scaena" }
+vigil = { path = "crates/vigil" }
