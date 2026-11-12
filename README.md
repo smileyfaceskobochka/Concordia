@@ -1,6 +1,6 @@
 # Concordia
 
-Concordia is a 3D rendering engine written in pure Rust on top of Vulkan, with one deliberate `unsafe` island in the `machina` crate where the driver API is touched. It renders PBR materials with image-based lighting, outputs HDR10 (SMPTE ST 2084 / PQ) or SDR, runs scenes authored as a node tree mirrored into a `hecs` ECS, simulates rigid bodies with Rapier, and exposes a live egui overlay and scene inspector. Scenes are text files in a Godot-flavoured `.cscn` format.
+Concordia is a 3D rendering engine written in pure Rust on top of Vulkan, with one deliberate `unsafe` island in the `machina` crate where the driver API is touched. It renders PBR materials with image-based lighting, outputs HDR10 (SMPTE ST 2084 / PQ) or SDR, runs scenes authored as a node tree mirrored into a `hecs` ECS, simulates rigid bodies with Rapier, and exposes a live egui overlay and scene inspector. Scenes are RON (Rust Object Notation) files.
 
 ![screenshot](./26_03_26.png)
 
@@ -12,8 +12,8 @@ Concordia is a 3D rendering engine written in pure Rust on top of Vulkan, with o
 - **Tone mapping** — exposure and ACES (Narkowicz) in a composite pass, encoding to sRGB or PQ (UI white pinned to 203 cd/m²).
 - **HDR pipeline** — the scene renders into an offscreen `R16G16B16A16_SFLOAT` target with a `D32_SFLOAT` depth buffer; the UI renders into its own sRGB target; a fullscreen composite pass tone maps and encodes into the swapchain.
 - **Two-layer scene** — an authoring node tree (names, local transforms, visibility, render resources, lights) mirrored into a `hecs` ECS (`NodeLink`, `LocalTransform`, `GlobalTransform`, `EcsParent`, `EcsChildren`, `Renderable`, `PointLight`) that handles transform propagation and render extraction.
-- **Physics** — Rapier rigid bodies (static/dynamic/kinematic) at a fixed 1/120 s timestep with an accumulator, driven by `collider` blocks in text scenes.
-- **Text scene format** — `.cscn` v4: nested nodes with `transform`, `mesh`, `model`, `collider` and `light` component blocks, plus flat `scene`, `camera`, `environment`, `material` and `mesh` resources.
+- **Physics** — Rapier rigid bodies (static/dynamic/kinematic) at a fixed 1/120 s timestep with an accumulator, driven by `collider` components in scene files.
+- **Text scene format** — RON documents deserialized into typed structs: nested nodes with `transform`, `mesh`, `model`, `collider` and `light` components, plus flat `scene`, `camera`, `environment`, `material` and `mesh` resources. Unknown fields are rejected, so typos fail loudly; shadow configuration (resolutions, cascade splits, per-light flags) is authored in the `environment` block, not hard-coded in the engine.
 - **Debug overlay** — egui stats window (FPS, frame time, draw calls, vertices, camera, GPU, active output path, exposure/speed/sensitivity sliders) and a scene inspector (outliner, transforms, animation playback, material editing).
 
 ## Architecture
@@ -29,7 +29,7 @@ The engine is a Cargo workspace of small, single-purpose crates named in Latin:
 | [lumen](./docs/crates/lumen.md) | Named pipeline registry over SPIR-V embedded with `include_bytes!`. |
 | [vista](./docs/crates/vista.md) | First-person camera with the Vulkan-flipped projection. |
 | [scaena](./docs/crates/scaena.md) | Authoring node tree on top of a `hecs` ECS scene: transforms, lights, animation. |
-| [tabula](./docs/crates/tabula.md) | `.cscn` v4 text scene parser. |
+| [tabula](./docs/crates/tabula.md) | RON scene format deserialized into typed structs. |
 | [memoria](./docs/crates/memoria.md) | Asset manager: glTF import, textures, HDRI environment/IBL. |
 | [physica](./docs/crates/physica.md) | Safe Rapier physics wrapper with a fixed timestep. |
 | [vigil](./docs/crates/vigil.md) | egui stats window and scene inspector. |
@@ -49,14 +49,14 @@ Debug builds are slow — the workspace sets all third-party dependencies to `op
 Run a text scene instead of the built-in demo:
 
 ```sh
-CONCORDIA_SCENE=assets/scenes/cornell_box.cscn cargo run -p nucleus --release
+CONCORDIA_SCENE=assets/scenes/cornell_box.ron cargo run -p nucleus --release
 ```
 
 Environment variables:
 
 | Variable | Effect |
 | --- | --- |
-| `CONCORDIA_SCENE` | Path (relative to `assets/`) of a `.cscn` v4 scene; unset runs the built-in demo. |
+| `CONCORDIA_SCENE` | Path (relative to `assets/`) of a RON scene file; unset runs the built-in demo. |
 | `CONCORDIA_HDR=1` | Request the HDR10 PQ swapchain instead of SDR sRGB. |
 | `CONCORDIA_HDRI` | Override the HDRI path used for the skybox and IBL. |
 | `CONCORDIA_ASSETS_DIR` | Override the asset directory (defaults to the repo's `assets/`). |

@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-basis.workspace = true
+ron.workspace = true
+serde.workspace = true

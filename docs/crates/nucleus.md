@@ -5,7 +5,7 @@
 ## Purpose
 
 - Bind every crate together into one executable (`cargo run -p nucleus`).
-- Build scenes: the built-in demo, glTF models, or `.cscn` v4 text scenes.
+- Build scenes: the built-in demo, glTF models, or RON scene files (`tabula`).
 - Own the global uniform buffer, descriptor sets and the three-pass frame.
 
 ## Layout

@@ -1,266 +1,339 @@
 //! `tabula` — the Concordia scene format.
 //!
-//! Version 4 is node-oriented for authoring and component-oriented for
-//! runtime data.  A scene declares nested nodes (the tree used by the editor,
-//! serialization and relative transforms); each node carries component blocks
-//! (`transform`, `mesh`, `model`, `collider`, `light`) that become ECS
-//! components when the engine loads it.
+//! Scenes are [RON](https://github.com/ron-rs/ron) documents deserialized into
+//! the typed structs below.  A scene declares nested nodes (the tree used by
+//! the editor, serialization and relative transforms); each node carries
+//! optional component structs (`transform`, `mesh`, `model`, `collider`,
+//! `light`) that become ECS components when the engine loads it.
 //!
-//! ```text
-//! cscn 4
+//! ```ron
+//! (
+//!   name: "Cornell Box",
 //!
-//! scene "Cornell Box" {
-//!   exposure = 1.0
-//! }
+//!   scene: (exposure: 1.25),
+//!   camera: (position: (0.0, 2.5, 2.3), target: (0.0, 2.4, 0.0), fov: 55.0),
+//!   environment: (
+//!     skybox: false,
+//!     lighting: false,
+//!     // Shadow configuration is authored here, not hard-coded in the engine:
+//!     shadows: true,
+//!     shadow_resolution: 2048,
+//!     cascade_fractions: [0.05, 0.2, 0.55, 1.0],
+//!   ),
 //!
-//! material "white" {
-//!   albedo = [0.73, 0.73, 0.73]
-//!   roughness = 0.85
-//! }
+//!   materials: [
+//!     (id: "white", shader: "pbr", albedo: (0.73, 0.73, 0.73, 1.0), roughness: 0.85),
+//!   ],
+//!   meshes: [ (id: "cube", primitive: "cube") ],
 //!
-//! node "Root" {
-//!   node "Floor" {
-//!     transform {
-//!       position = [0, -0.05, 0]
-//!       scale = [5.1, 0.1, 5.1]
-//!     }
-//!     mesh {
-//!       primitive = "cube"
-//!       material = "white"
-//!     }
-//!   }
-//! }
+//!   nodes: [
+//!     (name: "Root", children: [
+//!       (name: "Floor",
+//!         transform: (position: (0.0, -0.05, 0.0), scale: (5.1, 0.1, 5.1)),
+//!         mesh: (primitive: "cube", material: "white")),
+//!     ]),
+//!   ],
+//! )
 //! ```
 //!
-//! Values are numbers, booleans, quoted or bare strings, and bracketed
-//! vectors: `[x, y, z]` for vectors and `[r, g, b, a]` for colours.  `#` and
-//! `//` start comments.
+//! Vector values are RON tuples `(x, y, z)`; colours are four components.
+//! Unknown fields are rejected (`deny_unknown_fields`), so a typo in a scene
+//! fails the load with the offending key instead of silently falling back.
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use basis::Vec3;
+use serde::Deserialize;
 
-pub const FORMAT_VERSION: u32 = 4;
+/// Top-level units: three floats.
+pub type Vec3 = [f32; 3];
 
-/// A single property value.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Value {
-  Float(f32),
-  Int(i64),
-  Bool(bool),
-  Str(String),
-  /// Bracketed list.  Length is validated by the accessor, not the parser.
-  Vector(Vec<f32>),
-}
-
-/// An unordered bag of properties with typed accessors.
-#[derive(Clone, Debug, Default)]
-pub struct Props {
-  values: HashMap<String, Value>,
-}
-
-impl Props {
-  pub fn get(&self, key: &str) -> Option<&Value> {
-    self.values.get(key)
-  }
-
-  pub fn insert(&mut self, key: impl Into<String>, value: Value) {
-    self.values.insert(key.into(), value);
-  }
-
-  pub fn is_empty(&self) -> bool {
-    self.values.is_empty()
-  }
-
-  pub fn str(&self, key: &str) -> Option<&str> {
-    match self.get(key) {
-      Some(Value::Str(value)) => Some(value),
-      _ => None,
-    }
-  }
-
-  pub fn f32(&self, key: &str) -> Option<f32> {
-    match self.get(key) {
-      Some(Value::Float(value)) => Some(*value),
-      Some(Value::Int(value)) => Some(*value as f32),
-      _ => None,
-    }
-  }
-
-  pub fn bool(&self, key: &str) -> Option<bool> {
-    match self.get(key) {
-      Some(Value::Bool(value)) => Some(*value),
-      _ => None,
-    }
-  }
-
-  pub fn vec3(&self, key: &str) -> Option<Vec3> {
-    match self.get(key) {
-      Some(Value::Vector(values)) if values.len() >= 3 => {
-        Some(Vec3::new(values[0], values[1], values[2]))
-      }
-      _ => None,
-    }
-  }
-
-  pub fn color(&self, key: &str) -> Option<[f32; 4]> {
-    match self.get(key) {
-      Some(Value::Vector(values)) => match values.as_slice() {
-        [r, g, b] => Some([*r, *g, *b, 1.0]),
-        [r, g, b, a] => Some([*r, *g, *b, *a]),
-        _ => None,
-      },
-      _ => None,
-    }
-  }
-
-  /// Accepts either a three- or four-component colour vector.
-  pub fn vec3_or_color(&self, key: &str) -> Option<Vec3> {
-    match self.get(key) {
-      Some(Value::Vector(values)) if values.len() >= 3 => {
-        Some(Vec3::new(values[0], values[1], values[2]))
-      }
-      _ => None,
-    }
-  }
-}
-
-/// A top-level resource definition (`material "white"`, `mesh "cube"`).
-#[derive(Clone, Debug)]
-pub struct Resource {
-  pub id: String,
-  pub props: Props,
-}
-
-/// A component block attached to a node.
-#[derive(Clone, Debug)]
-pub struct Component {
-  pub kind: String,
-  pub props: Props,
-}
-
-/// An authoring node.  Children are nested in the file.
-#[derive(Clone, Debug)]
-pub struct SceneNode {
-  pub name: String,
-  /// Node-level properties such as `visible = false`.
-  pub props: Props,
-  pub components: Vec<Component>,
-  pub children: Vec<SceneNode>,
-}
-
-impl SceneNode {
-  pub fn component(&self, kind: &str) -> Option<&Props> {
-    self
-      .components
-      .iter()
-      .find(|component| component.kind == kind)
-      .map(|component| &component.props)
-  }
-}
-
-/// A fully parsed scene file.
-#[derive(Clone, Debug, Default)]
+/// The full scene document; the outermost RON value of a scene file.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SceneDocument {
-  pub format: u32,
+  /// Display name, used by the overlay title.
+  #[serde(default)]
   pub name: String,
-  pub scene: Props,
-  pub camera: Props,
-  pub environment: Props,
-  pub materials: Vec<Resource>,
-  pub meshes: Vec<Resource>,
-  pub nodes: Vec<SceneNode>,
+  /// Scene-wide rendering settings.
+  #[serde(default)]
+  pub scene: SceneSettings,
+  /// Initial camera placement.
+  #[serde(default)]
+  pub camera: CameraDef,
+  /// Sky/lighting/shadow configuration.
+  #[serde(default)]
+  pub environment: EnvironmentDef,
+  /// Named material resources, referenced by `mesh.material`.
+  #[serde(default)]
+  pub materials: Vec<MaterialDef>,
+  /// Named mesh resources, referenced by `mesh.primitive`.
+  #[serde(default)]
+  pub meshes: Vec<MeshDef>,
+  /// The node tree (at least one root node).
+  #[serde(default)]
+  pub nodes: Vec<NodeDef>,
 }
 
 impl SceneDocument {
-  pub fn material(&self, id: &str) -> Option<&Resource> {
-    self.materials.iter().find(|resource| resource.id == id)
+  pub fn material(&self, id: &str) -> Option<&MaterialDef> {
+    self.materials.iter().find(|material| material.id == id)
   }
 
-  pub fn mesh(&self, id: &str) -> Option<&Resource> {
-    self.meshes.iter().find(|resource| resource.id == id)
+  pub fn mesh(&self, id: &str) -> Option<&MeshDef> {
+    self.meshes.iter().find(|mesh| mesh.id == id)
   }
 }
 
-/// Parse a scene from a string.
+/// Scene-wide settings (`scene:` block).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneSettings {
+  /// Tone-mapping exposure (composite pass).
+  pub exposure: Option<f32>,
+  /// Clear colour of the HDR target.
+  pub background: Option<Vec3>,
+}
+
+/// Initial camera (`camera:` block).  `position` and `target` are required
+/// together; rotations come from `look_at`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraDef {
+  pub position: Option<Vec3>,
+  pub target: Option<Vec3>,
+  pub up: Option<Vec3>,
+  /// Vertical field of view in degrees.
+  pub fov: Option<f32>,
+  pub near: Option<f32>,
+  pub far: Option<f32>,
+}
+
+/// Environment (`environment:` block): sky, lighting and — authorable, not
+/// hard-coded — shadow configuration.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentDef {
+  /// Render the HDRI as the sky background.
+  #[serde(default)]
+  pub skybox: bool,
+  /// Let the HDRI contribute diffuse (SH9) and specular (mip) light.
+  #[serde(default)]
+  pub lighting: bool,
+  /// IBL intensity multiplier when `lighting` is on (default 1.0).
+  pub ibl: Option<f32>,
+  /// Flat ambient fill colour for sealed scenes without IBL.  Defaults to
+  /// black (env-lighting off) when the HDRI provides the light.
+  pub ambient: Option<Vec3>,
+  /// Physics gravity (default `(0, -9.81, 0)`).
+  pub gravity: Option<Vec3>,
+
+  /// Render shadow maps for lights that request them.
+  pub shadows: Option<bool>,
+  /// Directional (cascade) atlas resolution, one layer per cascade.
+  pub shadow_resolution: Option<u32>,
+  /// Spot shadow map resolution (one layer per shadowed spot light).
+  pub shadow_spot_resolution: Option<u32>,
+  /// Point shadow map resolution (six layers per shadowed point light).
+  pub shadow_point_resolution: Option<u32>,
+  /// Near plane of spot/point shadow projections (default 0.05).
+  pub shadow_near: Option<f32>,
+  /// Cascade far-bound fractions of the camera frustum depth, near → far.
+  /// Defaults to engine-chosen splits when absent.
+  pub cascade_fractions: Option<Vec<f32>>,
+}
+
+/// A material resource.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialDef {
+  pub id: String,
+  /// Pipeline name (`pbr`, `unlit`, ...).  Default `pbr`.
+  pub shader: Option<String>,
+  /// Base colour factor.
+  pub albedo: Option<[f32; 4]>,
+  /// Texture paths, relative to the assets directory.
+  pub albedo_map: Option<String>,
+  pub normal_map: Option<String>,
+  pub metallic_roughness_map: Option<String>,
+  pub ao_map: Option<String>,
+  pub emissive_map: Option<String>,
+  /// Emissive colour factor.
+  pub emissive: Option<Vec3>,
+  /// Emissive strength multiplier.
+  pub emissive_power: Option<f32>,
+  pub roughness: Option<f32>,
+  pub metallic: Option<f32>,
+  pub normal_scale: Option<f32>,
+  pub transmission: Option<f32>,
+  pub clearcoat: Option<f32>,
+  pub clearcoat_roughness: Option<f32>,
+  pub double_sided: Option<bool>,
+  /// Alpha-as-coverage threshold.
+  pub alpha_cutoff: Option<f32>,
+  /// Alpha interpretation: `opaque`, `mask` or `blend`.
+  pub alpha: Option<AlphaModeDef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlphaModeDef {
+  Opaque,
+  Mask,
+  Blend,
+}
+
+/// A mesh resource.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshDef {
+  pub id: String,
+  /// Procedural primitive name (`cube`).  Default `cube`.
+  pub primitive: Option<String>,
+}
+
+/// Per-node transform.  All fields optional; missing means identity.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransformDef {
+  /// World-space position (local, under the parent's transform).
+  pub position: Option<Vec3>,
+  /// Euler rotation in degrees, `(pitch, yaw, roll)`.
+  pub rotation: Option<Vec3>,
+  pub scale: Option<Vec3>,
+  /// Constant rotation speed in degrees per second.
+  pub angular_velocity: Option<Vec3>,
+}
+
+/// The mesh component of a node.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshRefDef {
+  /// Either a procedural primitive or the id of a top-level `meshes` entry.
+  pub primitive: Option<String>,
+  /// Id of a material resource.
+  pub material: Option<String>,
+}
+
+/// glTF model import into the node's children.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDef {
+  /// glTF/GLB path, relative to the assets directory.
+  pub path: String,
+}
+
+/// Light component: kind plus the parameters each kind uses.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightDef {
+  /// Light kind.  Default `point`.
+  pub kind: Option<LightKindDef>,
+  /// Radiance colour.  Default white.
+  pub color: Option<Vec3>,
+  /// Intensity; point/spot falloff divides by `1 + d²`.
+  pub intensity: Option<f32>,
+  /// Point/spot distance cutoff (0 = infinite).
+  pub range: Option<f32>,
+  /// Spot inner cone half-angle, degrees (fully lit).
+  pub inner: Option<f32>,
+  /// Spot outer cone half-angle, degrees (falloff to zero).
+  pub outer: Option<f32>,
+  /// Render shadow maps for this light.  Default true.
+  #[serde(default = "yes")]
+  pub cast_shadows: bool,
+  /// Shadow projection far plane for point lights, world units (0 = auto).
+  pub shadow_far: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LightKindDef {
+  Directional,
+  Point,
+  Spot,
+}
+
+/// Collider component: one Rapier body per node.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColliderDef {
+  /// Body kind.  Default `dynamic`.
+  pub body: Option<BodyKindDef>,
+  /// Collision shape.  Default `box`.
+  pub shape: Option<ShapeKindDef>,
+  pub friction: Option<f32>,
+  pub restitution: Option<f32>,
+  pub gravity_scale: Option<f32>,
+  pub linear_damping: Option<f32>,
+  pub angular_damping: Option<f32>,
+  /// Continuous collision detection for fast movers.
+  pub ccd: Option<bool>,
+  /// Explicit box half-size hint (default: the node's world scale).
+  pub size: Option<Vec3>,
+  /// Ball/capsule/cylinder radius (default: derived from world scale).
+  pub radius: Option<f32>,
+  /// Capsule/cylinder height (default: derived from world scale).
+  pub height: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BodyKindDef {
+  Static,
+  #[default]
+  Dynamic,
+  Kinematic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShapeKindDef {
+  #[default]
+  Box,
+  Ball,
+  Sphere,
+  Capsule,
+  Cylinder,
+}
+
+/// An authoring node.  Children are nested in the `children` list.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeDef {
+  pub name: String,
+  /// Hidden nodes are skipped by rendering and physics.  Default true.
+  #[serde(default = "yes")]
+  pub visible: bool,
+  #[serde(default)]
+  pub transform: TransformDef,
+  pub mesh: Option<MeshRefDef>,
+  pub model: Option<ModelDef>,
+  pub light: Option<LightDef>,
+  pub collider: Option<ColliderDef>,
+  #[serde(default)]
+  pub children: Vec<NodeDef>,
+}
+
+fn yes() -> bool {
+  true
+}
+
+/// Parse a scene from a RON string.
 pub fn parse_str(source: &str) -> Result<SceneDocument> {
-  let mut format = 0u32;
-  let mut seen_header = false;
-  let mut root: Vec<Section> = Vec::new();
-  let mut stack: Vec<Section> = Vec::new();
-
-  for (index, raw_line) in source.lines().enumerate() {
-    let line_number = index + 1;
-    let line = strip_comment(raw_line).trim();
-    if line.is_empty() {
-      continue;
-    }
-
-    if !seen_header {
-      let mut tokens = line.split_whitespace();
-      if tokens.next() != Some("cscn") {
-        bail!("line {line_number}: expected the `cscn 4` header");
-      }
-      format = tokens
-        .next()
-        .ok_or_else(|| anyhow!("line {line_number}: `cscn` needs a version"))?
-        .parse::<u32>()
-        .with_context(|| format!("line {line_number}: invalid scene version"))?;
-      if format != FORMAT_VERSION {
-        bail!("line {line_number}: unsupported scene version {format}, expected {FORMAT_VERSION}");
-      }
-      seen_header = true;
-      continue;
-    }
-
-    if line == "}" {
-      let section = stack
-        .pop()
-        .ok_or_else(|| anyhow!("line {line_number}: unexpected `}}`"))?;
-      if let Some(parent) = stack.last_mut() {
-        parent.children.push(section);
-      } else {
-        root.push(section);
-      }
-      continue;
-    }
-
-    if let Some(header) = line.strip_suffix('{') {
-      let (kind, name) = parse_header(header.trim(), line_number)?;
-      stack.push(Section {
-        kind,
-        name,
-        props: Props::default(),
-        children: Vec::new(),
-      });
-      continue;
-    }
-
-    let (key, value) = line
-      .split_once('=')
-      .ok_or_else(|| anyhow!("line {line_number}: expected `key = value` or a block"))?;
-    let key = key.trim();
-    validate_key(key, line_number)?;
-    let value = parse_value(value.trim())
-      .with_context(|| format!("line {line_number}: invalid value for `{key}`"))?;
-    let current = stack
-      .last_mut()
-      .ok_or_else(|| anyhow!("line {line_number}: property outside a block"))?;
-    current.props.insert(key, value);
+  // `IMPLICIT_SOME` lets scene authors write plain values (`exposure: 1.0`)
+  // for `Option<T>` fields — the explicit `Some(...)`/`None` wrappers stay
+  // available for the rare case where they are wanted.
+  let parser = ron::Options::default()
+    .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
+  let document: SceneDocument =
+    parser.from_str(source).map_err(|error| anyhow!("invalid scene: {error}"))?;
+  if document.nodes.is_empty() {
+    bail!("scene contains no nodes");
   }
-
-  if let Some(section) = stack.last() {
-    bail!("unclosed `{}` block", section.kind);
-  }
-  if !seen_header {
-    bail!("missing the `cscn 4` header");
-  }
-
-  build_document(format, root)
+  Ok(document)
 }
 
 /// Parse a scene file from disk.
@@ -271,299 +344,60 @@ pub fn parse_file(path: impl AsRef<Path>) -> Result<SceneDocument> {
   parse_str(&source).with_context(|| format!("failed to parse scene {}", path.display()))
 }
 
-struct Section {
-  kind: String,
-  name: String,
-  props: Props,
-  children: Vec<Section>,
-}
-
-fn build_document(format: u32, root: Vec<Section>) -> Result<SceneDocument> {
-  let mut document = SceneDocument {
-    format,
-    ..SceneDocument::default()
-  };
-
-  for section in root {
-    match section.kind.as_str() {
-      "scene" => {
-        if !section.name.is_empty() {
-          document.name = section.name;
-        }
-        if let Some(name) = section.props.str("name") {
-          document.name = name.to_string();
-        }
-        document.scene = section.props;
-      }
-      "camera" => document.camera = section.props,
-      "environment" => document.environment = section.props,
-      "material" => {
-        let id = required_name(&section, "material")?;
-        document.materials.push(Resource {
-          id,
-          props: section.props,
-        });
-      }
-      "mesh" => {
-        let id = required_name(&section, "mesh")?;
-        document.meshes.push(Resource {
-          id,
-          props: section.props,
-        });
-      }
-      "node" => document.nodes.push(build_node(section)?),
-      other => eprintln!("scene: ignoring unknown top-level block `{other}`"),
-    }
-  }
-
-  if document.nodes.is_empty() {
-    bail!("scene contains no `node` blocks");
-  }
-
-  Ok(document)
-}
-
-fn build_node(section: Section) -> Result<SceneNode> {
-  let name = required_name(&section, "node")?;
-  let mut components = Vec::new();
-  let mut children = Vec::new();
-
-  for child in section.children {
-    match child.kind.as_str() {
-      "node" => children.push(build_node(child)?),
-      "transform" | "mesh" | "model" | "collider" | "light" => {
-        components.push(Component {
-          kind: child.kind,
-          props: child.props,
-        });
-      }
-      other => eprintln!("scene: ignoring unknown component `{other}` on node `{name}`"),
-    }
-  }
-
-  Ok(SceneNode {
-    name,
-    props: section.props,
-    components,
-    children,
-  })
-}
-
-fn required_name(section: &Section, kind: &str) -> Result<String> {
-  if section.name.is_empty() {
-    bail!("`{kind}` block needs a quoted name");
-  }
-  Ok(section.name.clone())
-}
-
-fn parse_header(input: &str, line: usize) -> Result<(String, String)> {
-  let (kind, rest) = split_first(input);
-  if kind.is_empty() || !is_identifier(kind) {
-    bail!("line {line}: invalid block name `{kind}`");
-  }
-
-  let rest = rest.trim();
-  let name = if rest.is_empty() {
-    String::new()
-  } else if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
-    unescape(&rest[1..rest.len() - 1])
-  } else {
-    bail!("line {line}: block names must be quoted strings");
-  };
-
-  Ok((kind.to_string(), name))
-}
-
-fn split_first(input: &str) -> (&str, &str) {
-  match input.find(char::is_whitespace) {
-    Some(index) => (&input[..index], &input[index..]),
-    None => (input, ""),
-  }
-}
-
-fn validate_key(key: &str, line: usize) -> Result<()> {
-  if key.is_empty() || !is_identifier(key) {
-    bail!("line {line}: invalid property name `{key}`");
-  }
-  Ok(())
-}
-
-fn is_identifier(value: &str) -> bool {
-  let mut characters = value.chars();
-  matches!(characters.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
-    && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
-}
-
-/// Remove a `#` or `//` comment while respecting quoted strings.
-fn strip_comment(line: &str) -> &str {
-  let bytes = line.as_bytes();
-  let mut quoted = false;
-  let mut index = 0;
-  while index < bytes.len() {
-    match bytes[index] {
-      b'"' => quoted = !quoted,
-      b'#' if !quoted => return &line[..index],
-      b'/' if !quoted && bytes.get(index + 1) == Some(&b'/') => return &line[..index],
-      _ => {}
-    }
-    index += 1;
-  }
-  line
-}
-
-fn parse_value(raw: &str) -> Result<Value> {
-  let raw = raw.trim();
-  if raw.is_empty() {
-    bail!("empty value");
-  }
-
-  if raw.starts_with('"') {
-    if raw.len() < 2 || !raw.ends_with('"') {
-      bail!("unterminated string");
-    }
-    return Ok(Value::Str(unescape(&raw[1..raw.len() - 1])));
-  }
-
-  if raw.starts_with('[') {
-    if !raw.ends_with(']') {
-      bail!("unterminated vector, expected `]`");
-    }
-    let inner = &raw[1..raw.len() - 1];
-    let mut values = Vec::new();
-    if !inner.trim().is_empty() {
-      for component in inner.split(',') {
-        values.push(
-          component
-            .trim()
-            .parse::<f32>()
-            .with_context(|| format!("`{}` is not a number", component.trim()))?,
-        );
-      }
-    }
-    if values.len() < 2 || values.len() > 4 {
-      bail!("vectors need 2 to 4 components, found {}", values.len());
-    }
-    return Ok(Value::Vector(values));
-  }
-
-  if raw.eq_ignore_ascii_case("true") {
-    return Ok(Value::Bool(true));
-  }
-  if raw.eq_ignore_ascii_case("false") {
-    return Ok(Value::Bool(false));
-  }
-
-  if !raw.contains(['.', 'e', 'E'])
-    && let Ok(integer) = raw.parse::<i64>()
-  {
-    return Ok(Value::Int(integer));
-  }
-
-  if let Ok(float) = raw.parse::<f32>() {
-    return Ok(Value::Float(float));
-  }
-
-  // Bare words are strings, so `shader = pbr` and `body = static` work.
-  Ok(Value::Str(raw.to_string()))
-}
-
-fn unescape(input: &str) -> String {
-  let mut output = String::with_capacity(input.len());
-  let mut characters = input.chars();
-  while let Some(character) = characters.next() {
-    if character != '\\' {
-      output.push(character);
-      continue;
-    }
-    match characters.next() {
-      Some('n') => output.push('\n'),
-      Some('t') => output.push('\t'),
-      Some('"') => output.push('"'),
-      Some('\\') => output.push('\\'),
-      Some(other) => {
-        output.push('\\');
-        output.push(other);
-      }
-      None => output.push('\\'),
-    }
-  }
-  output
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
 
   const SAMPLE: &str = r#"
-# a comment
-cscn 4
+(
+  name: "Cornell Box",
 
-scene "Cornell Box" {
-  exposure = 1.25
-}
+  scene: (exposure: 1.25, background: (0.0, 0.0, 0.0)),
+  camera: (position: (0.0, 2.5, 2.3), target: (0.0, 2.4, 0.0), fov: 55.0),
+  environment: (
+    skybox: false,
+    lighting: false,
+    gravity: (0.0, -9.81, 0.0),
+    shadows: true,
+    shadow_resolution: 2048,
+    cascade_fractions: [0.05, 0.2, 0.55, 1.0],
+  ),
 
-camera "Main" {
-  position = [0, 2.5, 2.3]
-  target = [0, 2.4, 0]
-  fov = 55
-}
+  materials: [
+    (id: "white", albedo: (0.73, 0.73, 0.73, 1.0), roughness: 0.85),
+  ],
+  meshes: [ (id: "cube", primitive: "cube") ],
 
-environment {
-  skybox = false
-  lighting = false
-  gravity = [0, -9.81, 0]
-}
-
-material "white" {
-  shader = pbr
-  albedo = [0.73, 0.73, 0.73, 1]
-  roughness = 0.85
-}
-
-mesh "cube" {
-  primitive = "cube"
-}
-
-node "Root" {
-  node "Floor" {
-    visible = true
-    transform {
-      position = [0, -0.05, 0]
-      scale = [5.1, 0.1, 5.1]
-    }
-    mesh {
-      primitive = "cube"
-      material = "white"
-    }
-    collider {
-      body = static
-    }
-  }
-
-  node "Light" {
-    transform {
-      position = [0, 4.86, 0.75]
-    }
-    light {
-      kind = point
-      color = [1, 0.95, 0.88]
-      intensity = 35
-    }
-  }
-}
+  nodes: [
+    (name: "Root", children: [
+      (name: "Floor", visible: true,
+        transform: (position: (0.0, -0.05, 0.0), scale: (5.1, 0.1, 5.1)),
+        mesh: (primitive: "cube", material: "white"),
+        collider: (body: static)),
+      (name: "Light",
+        transform: (position: (0.0, 4.86, 0.75)),
+        light: (kind: point, color: (1.0, 0.95, 0.88), intensity: 35.0)),
+    ]),
+  ],
+)
 "#;
 
   #[test]
   fn parses_nodes_components_and_values() {
     let document = parse_str(SAMPLE).unwrap();
-    assert_eq!(document.format, 4);
     assert_eq!(document.name, "Cornell Box");
-    assert_eq!(document.scene.f32("exposure"), Some(1.25));
+    assert_eq!(document.scene.exposure, Some(1.25));
+    assert_eq!(document.scene.background, Some([0.0, 0.0, 0.0]));
     assert_eq!(
-      document.camera.vec3("position"),
-      Some(Vec3::new(0.0, 2.5, 2.3))
+      document.camera.position,
+      Some([0.0, 2.5, 2.3])
     );
-    assert_eq!(document.environment.bool("lighting"), Some(false));
+    assert!(!document.environment.lighting);
+    assert_eq!(document.environment.shadow_resolution, Some(2048));
+    assert_eq!(
+      document.environment.cascade_fractions,
+      Some(vec![0.05, 0.2, 0.55, 1.0])
+    );
     assert_eq!(document.materials.len(), 1);
     assert_eq!(document.meshes.len(), 1);
     assert_eq!(document.nodes.len(), 1);
@@ -574,73 +408,75 @@ node "Root" {
 
     let floor = &root.children[0];
     assert_eq!(floor.name, "Floor");
-    assert_eq!(floor.props.bool("visible"), Some(true));
-    let transform = floor.component("transform").unwrap();
-    assert_eq!(transform.vec3("scale"), Some(Vec3::new(5.1, 0.1, 5.1)));
-    let mesh = floor.component("mesh").unwrap();
-    assert_eq!(mesh.str("material"), Some("white"));
-    assert_eq!(mesh.str("primitive"), Some("cube"));
+    assert!(floor.visible);
     assert_eq!(
-      floor.component("collider").unwrap().str("body"),
-      Some("static")
+      floor.transform.scale,
+      Some([5.1, 0.1, 5.1])
+    );
+    let mesh = floor.mesh.as_ref().unwrap();
+    assert_eq!(mesh.material.as_deref(), Some("white"));
+    assert_eq!(mesh.primitive.as_deref(), Some("cube"));
+    assert_eq!(
+      floor.collider.as_ref().and_then(|collider| collider.body),
+      Some(BodyKindDef::Static)
     );
 
     let light = &root.children[1];
-    assert_eq!(
-      light.component("light").unwrap().f32("intensity"),
-      Some(35.0)
-    );
+    let light_def = light.light.as_ref().unwrap();
+    assert_eq!(light_def.kind, Some(LightKindDef::Point));
+    assert_eq!(light_def.intensity, Some(35.0));
+    assert!(light_def.cast_shadows);
+
     let material = document.material("white").unwrap();
-    assert_eq!(material.props.f32("roughness"), Some(0.85));
-    assert_eq!(
-      material.props.color("albedo"),
-      Some([0.73, 0.73, 0.73, 1.0])
-    );
+    assert_eq!(material.roughness, Some(0.85));
+    assert_eq!(material.albedo, Some([0.73, 0.73, 0.73, 1.0]));
   }
 
   #[test]
-  fn strips_comments_but_not_quoted_hashes() {
-    let document = parse_str("cscn 4\nnode \"A#B\" {\n  visible = true # trailing\n}\n").unwrap();
-    assert_eq!(document.nodes[0].name, "A#B");
-    assert_eq!(document.nodes[0].props.bool("visible"), Some(true));
+  fn defaults_are_applied() {
+    let document = parse_str("(nodes: [(name: \"A\")])").unwrap();
+    assert_eq!(document.name, "");
+    assert_eq!(document.scene.exposure, None);
+    assert!(document.nodes[0].visible);
+    assert!(document.nodes[0].transform.scale.is_none());
+    assert!(document.nodes[0].light.is_none());
   }
 
   #[test]
-  fn rejects_missing_header() {
-    let error = parse_str("node \"A\" {\n}\n").unwrap_err();
-    assert!(error.to_string().contains("cscn 4"));
+  fn rejects_unknown_fields() {
+    let error = parse_str("(nodes: [(name: \"A\", colliders: [])])").unwrap_err();
+    assert!(error.to_string().contains("Unexpected field"), "{error}");
   }
 
   #[test]
-  fn rejects_unclosed_blocks() {
-    let error = parse_str("cscn 4\nnode \"A\" {\n").unwrap_err();
-    assert!(error.to_string().contains("unclosed"));
+  fn rejects_missing_nodes() {
+    let error = parse_str("(name: \"empty\")").unwrap_err();
+    assert!(error.to_string().contains("no nodes"));
+  }
+
+  #[test]
+  fn rejects_broken_ron() {
+    assert!(parse_str("(nodes: [").is_err());
   }
 
   #[test]
   fn parses_the_shipped_scenes() {
     let scenes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scenes");
-    for name in ["cornell_box.cscn", "cornell_physics.cscn"] {
+    for name in ["cornell_box.ron", "cornell_physics.ron"] {
       let document =
         parse_file(scenes.join(name)).unwrap_or_else(|error| panic!("{name}: {error:#}"));
       assert!(!document.nodes.is_empty(), "{name} has no nodes");
-      assert_eq!(document.environment.bool("lighting"), Some(false), "{name}");
+      assert!(!document.environment.lighting, "{name}");
 
       let lights: Vec<_> = document
         .nodes
         .iter()
         .flat_map(|node| node.children.iter())
-        .filter_map(|node| node.component("light"))
+        .filter_map(|node| node.light.as_ref())
         .collect();
       assert_eq!(lights.len(), 1, "{name} should have exactly one light");
-      assert_eq!(lights[0].str("kind"), Some("point"));
-      assert!(lights[0].f32("intensity").unwrap() > 0.0);
+      assert_eq!(lights[0].kind, Some(LightKindDef::Point));
+      assert!(lights[0].intensity.unwrap_or(0.0) > 0.0);
     }
-  }
-
-  #[test]
-  fn rejects_properties_outside_blocks() {
-    let error = parse_str("cscn 4\nexposure = 1\n").unwrap_err();
-    assert!(error.to_string().contains("outside a block"));
   }
 }

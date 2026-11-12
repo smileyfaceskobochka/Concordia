@@ -1,5 +1,39 @@
 # 🔥 Concordia Dev-Log (Kinda Sorta)
 
+## 📅 Dev‑Log Entry: 12.11.26 (Even Later) - Scenes Speak RON Now
+
+The hand-rolled `.cscn` parser is gone. Scenes are RON documents now, deserialized by `serde` into compile-time-checked structs — which also became the vehicle for the "everything scene-authorable" rule: shadow configuration now lives in the scene, not in engine constants.
+
+### What Achieved
+
+#### 1. The Format
+* `assets/scenes/*.ron` replace the `.cscn` files. A scene is one `SceneDocument` value: `name`, `scene`, `camera`, `environment`, `materials[]`, `meshes[]`, `nodes[]` with nested `children`.
+* RON's `IMPLICIT_SOME` extension is on, so optional fields read like plain values (`exposure: 1.0`); bare identifiers work for enums (`body: static`, `kind: point`).
+* Every struct is `#[serde(deny_unknown_fields)]` — a typo like `colliders:` now fails the load naming the offending field, instead of the old parser's silent default. The dynamic `Props`/`Value` property bag and all of its stringly-typed accessors (`str("shader")`, `f32("intensity")`...) are gone.
+
+#### 2. Shadow Config Is Scene Data
+* `environment` gained typed shadow fields: `shadows`, `shadow_resolution`, `shadow_spot_resolution`, `shadow_point_resolution`, `shadow_near`, `cascade_fractions`. `nucleus` stores them in a `ShadowConfig` the renderer will consume; the engine keeps only capability limits (atlas layer counts), never resolutions or splits.
+* Lights gained `cast_shadows` (default true) and `shadow_far` (0 = auto) in the scene file.
+
+#### 3. The Port
+* `tabula` was rewritten around `ron` + `serde::Deserialize` (no more hand-rolled line parser, no more `basis` dependency). `parse_file`/`parse_str` signatures unchanged; every consumer field-by-field migrated in `nucleus` (materials, camera, environment, transforms, lights, colliders — physics scenes produce the same 13 bodies as before).
+* RON tuple syntax maps to fixed-size arrays (`(x, y, z)` → `[f32; 3]`); variable-length lists use square brackets (`cascade_fractions: [0.05, 0.2, 0.55, 1.0]`).
+* Docs updated: README and `docs/crates/tabula.md` describe the RON schema; the crate doc records the parser's history.
+
+```ron
+(
+  name: "The Cornell Box",
+  environment: (skybox: false, lighting: false, shadows: true, shadow_resolution: 2048),
+  nodes: [ (name: "CornellBox", children: [ (name: "Floor", mesh: (material: "white"), ...) ]) ],
+)
+```
+
+<small>Two hundred lines of hand-rolled tokenizer for what `serde` does with a derive macro. The parser had one job and it still got `key = value` outside a block wrong only sometimes.</small>
+
+---
+
+
+
 ## 📅 Dev‑Log Entry: 12.11.26 (Later) - The Light Array
 
 One directional and one point light were hard-wired into the UBO. The engine now has a real light architecture: every scene light — directional, point, spot — is packed into a per-frame storage buffer and the shader loops over all of them.

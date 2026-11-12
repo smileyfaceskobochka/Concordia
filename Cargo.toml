@@ -31,7 +31,9 @@ gpu-allocator = { version = "0.28.0", default-features = false, features = ["std
 half = "2.7.1"
 hecs = "0.11.2"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "hdr"] }
+ron = "0.10.1"
 raw-window-handle = "0.6.2"
+serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 winit = "0.30.13"
 

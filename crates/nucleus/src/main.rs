@@ -161,6 +161,8 @@ struct Engine {
   ambient: Option<Vec3>,
   /// Colour used to clear the scene target.
   background: Vec3,
+  /// Shadow configuration, authored by the scene's `environment` block.
+  shadow_config: ShadowConfig,
   /// Present only for scenes containing `RigidBody3D`/`StaticBody3D` nodes.
   physics: Option<Physics>,
   physics_bodies: Vec<PhysicsBody>,
@@ -171,6 +173,25 @@ struct Engine {
 
   context: Option<Context>,
   window: Option<Window>,
+}
+
+/// Shadow-map settings, entirely scene-driven (`.ron` environment block).
+/// The engine keeps only hard capability limits (atlas layer counts), never
+/// resolutions or split fractions.
+#[derive(Clone, Debug)]
+struct ShadowConfig {
+  /// Master switch from the scene; `false` binds valid-but-unsampled targets.
+  enabled: bool,
+  /// Directional cascade atlas resolution (one layer per cascade).
+  dir_resolution: u32,
+  /// Spot shadow map resolution (one layer per shadowed spot light).
+  spot_resolution: u32,
+  /// Point shadow map resolution (six layers per shadowed point light).
+  point_resolution: u32,
+  /// Near plane for spot/point shadow projections.
+  near: f32,
+  /// Cascade far bounds as fractions of the camera's view depth range.
+  cascade_fractions: Vec<f32>,
 }
 
 impl Engine {
@@ -201,6 +222,14 @@ impl Engine {
       ibl_scale: 1.0,
       ambient: None,
       background: Vec3::ZERO,
+      shadow_config: ShadowConfig {
+        enabled: false,
+        dir_resolution: 2048,
+        spot_resolution: 1024,
+        point_resolution: 1024,
+        near: 0.05,
+        cascade_fractions: vec![0.05, 0.2, 0.55, 1.0],
+      },
       physics: None,
       physics_bodies: Vec::new(),
       camera_fov: 45.0,
@@ -351,9 +380,7 @@ impl Engine {
     if let Some(path) = &scene_path
       && let Ok(document) = tabula::parse_file(path)
     {
-      let environment = &document.environment;
-      needs_hdri = environment.bool("skybox").unwrap_or(false)
-        || environment.bool("lighting").unwrap_or(false);
+      needs_hdri = document.environment.skybox || document.environment.lighting;
     }
 
     self
@@ -775,56 +802,55 @@ impl Engine {
 
       // Materials are top-level resources; texture paths are inline.
       let mut materials: HashMap<String, Rc<RefCell<Material>>> = HashMap::new();
-      for resource in &document.materials {
-        let props = &resource.props;
-        let mut material = Material::new(props.str("shader").unwrap_or("pbr"));
-        material.name = resource.id.clone();
-        material.albedo = load_texture(assets, props.str("albedo_map"), true)?;
-        material.normal = load_texture(assets, props.str("normal_map"), false)?;
+      for def in &document.materials {
+        let mut material = Material::new(def.shader.as_deref().unwrap_or("pbr"));
+        material.name = def.id.clone();
+        material.albedo = load_texture(assets, def.albedo_map.as_deref(), true)?;
+        material.normal = load_texture(assets, def.normal_map.as_deref(), false)?;
         material.metallic_roughness =
-          load_texture(assets, props.str("metallic_roughness_map"), false)?;
-        material.ao = load_texture(assets, props.str("ao_map"), false)?;
-        material.emissive = load_texture(assets, props.str("emissive_map"), true)?;
+          load_texture(assets, def.metallic_roughness_map.as_deref(), false)?;
+        material.ao = load_texture(assets, def.ao_map.as_deref(), false)?;
+        material.emissive = load_texture(assets, def.emissive_map.as_deref(), true)?;
 
-        if let Some(color) = props.color("albedo") {
+        if let Some(color) = def.albedo {
           material.base_color = color;
         }
-        if let Some(value) = props.f32("roughness") {
+        if let Some(value) = def.roughness {
           material.roughness = value;
         }
-        if let Some(value) = props.f32("metallic") {
+        if let Some(value) = def.metallic {
           material.metallic = value;
         }
-        if let Some(color) = props.vec3_or_color("emissive") {
-          material.emissive_factor = color.to_array();
+        if let Some(color) = def.emissive {
+          material.emissive_factor = color;
         }
-        if let Some(value) = props.f32("emissive_power") {
+        if let Some(value) = def.emissive_power {
           material.emissive_strength = value;
         }
-        if let Some(value) = props.f32("normal_scale") {
+        if let Some(value) = def.normal_scale {
           material.normal_scale = value;
         }
-        if let Some(value) = props.f32("transmission") {
+        if let Some(value) = def.transmission {
           material.transmission = value;
         }
-        if let Some(value) = props.f32("clearcoat") {
+        if let Some(value) = def.clearcoat {
           material.clearcoat = value;
         }
-        if let Some(value) = props.f32("clearcoat_roughness") {
+        if let Some(value) = def.clearcoat_roughness {
           material.clearcoat_roughness = value;
         }
-        if let Some(value) = props.bool("double_sided") {
+        if let Some(value) = def.double_sided {
           material.double_sided = value;
         }
-        if let Some(value) = props.f32("alpha_cutoff") {
+        if let Some(value) = def.alpha_cutoff {
           material.alpha_cutoff = value;
         }
-        material.alpha_mode = match props.str("alpha").unwrap_or("opaque") {
-          "mask" => AlphaMode::Mask,
-          "blend" => AlphaMode::Blend,
+        material.alpha_mode = match def.alpha {
+          Some(tabula::AlphaModeDef::Mask) => AlphaMode::Mask,
+          Some(tabula::AlphaModeDef::Blend) => AlphaMode::Blend,
           _ => AlphaMode::Opaque,
         };
-        materials.insert(resource.id.clone(), Rc::new(RefCell::new(material)));
+        materials.insert(def.id.clone(), Rc::new(RefCell::new(material)));
       }
 
       let cube = assets.load_mesh("procedural-cube", &MeshData::cube())?;
@@ -832,39 +858,59 @@ impl Engine {
     };
 
     // Scene-level rendering settings.
-    let scene = &document.scene;
-    if let Some(exposure) = scene.f32("exposure") {
+    if let Some(exposure) = document.scene.exposure {
       self.exposure = exposure;
     }
-    self.background = scene.vec3_or_color("background").unwrap_or(Vec3::ZERO);
+    self.background = document
+      .scene
+      .background
+      .map(Vec3::from_array)
+      .unwrap_or(Vec3::ZERO);
 
     // Text scenes have no ambient or directional fill by default.  A scene
     // opts into the HDRI by setting `lighting = true`; otherwise the only
-    // illumination is the explicit point-light components.
+    // illumination is the explicit light components.
     let environment = &document.environment;
-    let lighting = environment.bool("lighting").unwrap_or(false);
-    self.ambient = if lighting { None } else { Some(Vec3::ZERO) };
+    let lighting = environment.lighting;
+    self.ambient = if lighting {
+      environment.ambient.map(Vec3::from_array)
+    } else {
+      Some(Vec3::ZERO)
+    };
     self.ibl_scale = if lighting {
-      environment.f32("ibl").unwrap_or(1.0)
+      environment.ibl.unwrap_or(1.0)
     } else {
       0.0
     };
     self.scene.global_light_color = Vec3::ZERO;
 
+    // Shadow configuration is authored by the scene, not hard-coded here.
+    self.shadow_config = ShadowConfig {
+      enabled: environment.shadows.unwrap_or(false),
+      dir_resolution: environment.shadow_resolution.unwrap_or(2048),
+      spot_resolution: environment.shadow_spot_resolution.unwrap_or(1024),
+      point_resolution: environment.shadow_point_resolution.unwrap_or(1024),
+      near: environment.shadow_near.unwrap_or(0.05),
+      cascade_fractions: environment
+        .cascade_fractions
+        .clone()
+        .unwrap_or_else(|| vec![0.05, 0.2, 0.55, 1.0]),
+    };
+
     // Camera.
     let camera = &document.camera;
-    if let Some(position) = camera.vec3("position") {
-      let target = camera.vec3("target").unwrap_or(Vec3::ZERO);
-      let up = camera.vec3("up").unwrap_or(Vec3::Y);
-      self.camera.look_at(position, target, up);
+    if let Some(position) = camera.position {
+      let target = camera.target.map(Vec3::from_array).unwrap_or(Vec3::ZERO);
+      let up = camera.up.map(Vec3::from_array).unwrap_or(Vec3::Y);
+      self.camera.look_at(Vec3::from_array(position), target, up);
     } else {
       self
         .camera
         .look_at(Vec3::new(0.0, 2.5, 2.5), Vec3::new(0.0, 2.0, 0.0), Vec3::Y);
     }
-    self.camera_fov = camera.f32("fov").unwrap_or(45.0);
-    self.camera_near = camera.f32("near").unwrap_or(0.1);
-    self.camera_far = camera.f32("far").unwrap_or(100.0);
+    self.camera_fov = camera.fov.unwrap_or(45.0);
+    self.camera_near = camera.near.unwrap_or(0.1);
+    self.camera_far = camera.far.unwrap_or(100.0);
     self.camera.set_perspective(
       self.camera_fov,
       self.camera.aspect(),
@@ -874,7 +920,7 @@ impl Engine {
 
     // The skybox is display-only; `lighting` decides whether the HDRI also
     // contributes diffuse and specular light.
-    if environment.bool("skybox").unwrap_or(false) {
+    if environment.skybox {
       let skybox_texture = self
         .environment
         .as_ref()
@@ -892,11 +938,12 @@ impl Engine {
     }
 
     // Authoring nodes.  Each one spawns an ECS entity inside `Scene`; the
-    // component blocks become render/light/physics data for the runtime.
+    // component structs become render/light/physics data for the runtime.
     let gravity = environment
-      .vec3("gravity")
+      .gravity
+      .map(Vec3::from_array)
       .unwrap_or(Vec3::new(0.0, -9.81, 0.0));
-    let mut physics_nodes: Vec<(usize, tabula::Props)> = Vec::new();
+    let mut physics_nodes: Vec<(usize, tabula::ColliderDef)> = Vec::new();
     for node in &document.nodes {
       self.add_scene_node(
         node,
@@ -930,47 +977,46 @@ impl Engine {
   /// Recursively turn an authoring node into scene-graph data.
   fn add_scene_node(
     &mut self,
-    node: &tabula::SceneNode,
+    node: &tabula::NodeDef,
     parent: Option<usize>,
     cube: &Rc<MeshAsset>,
     materials: &HashMap<String, Rc<RefCell<Material>>>,
-    meshes: &[tabula::Resource],
-    physics_nodes: &mut Vec<(usize, tabula::Props)>,
+    meshes: &[tabula::MeshDef],
+    physics_nodes: &mut Vec<(usize, tabula::ColliderDef)>,
   ) -> Result<()> {
     let index = self.scene.add_entity(node.name.clone(), parent);
 
-    if let Some(transform) = node.component("transform") {
+    {
       let entity = self.scene.entity_mut(index).unwrap();
-      if let Some(position) = transform.vec3("position") {
-        entity.transform.position = position;
+      if let Some(position) = node.transform.position {
+        entity.transform.position = Vec3::from_array(position);
       }
-      if let Some(rotation) = transform.vec3("rotation") {
+      if let Some(rotation) = node.transform.rotation {
         entity.transform.rotation = Vec3::new(
-          rotation.x.to_radians(),
-          rotation.y.to_radians(),
-          rotation.z.to_radians(),
+          rotation[0].to_radians(),
+          rotation[1].to_radians(),
+          rotation[2].to_radians(),
         );
       }
-      if let Some(scale) = transform.vec3("scale") {
-        entity.transform.scale = scale;
+      if let Some(scale) = node.transform.scale {
+        entity.transform.scale = Vec3::from_array(scale);
       }
-      if let Some(angular) = transform.vec3("angular_velocity") {
+      if let Some(angular) = node.transform.angular_velocity {
         entity.transform.angular_velocity = Vec3::new(
-          angular.x.to_radians(),
-          angular.y.to_radians(),
-          angular.z.to_radians(),
+          angular[0].to_radians(),
+          angular[1].to_radians(),
+          angular[2].to_radians(),
         );
       }
-    }
-    if let Some(visible) = node.props.bool("visible") {
-      self.scene.entity_mut(index).unwrap().visible = visible;
+      entity.visible = node.visible;
     }
 
-    if let Some(mesh) = node.component("mesh") {
-      let primitive = mesh.str("primitive").unwrap_or("cube");
+    if let Some(mesh) = &node.mesh {
+      let primitive = mesh.primitive.as_deref().unwrap_or("cube");
       if let Some(mesh_asset) = resolve_mesh(primitive, cube, meshes) {
         let material = mesh
-          .str("material")
+          .material
+          .as_deref()
           .and_then(|id| materials.get(id).cloned());
         let entity = self.scene.entity_mut(index).unwrap();
         entity.mesh = Some(mesh_asset);
@@ -978,41 +1024,32 @@ impl Engine {
       }
     }
 
-    if let Some(light) = node.component("light") {
-      let kind = light.str("kind").unwrap_or("point");
-      let color = light.vec3_or_color("color").unwrap_or(Vec3::ONE);
-      let intensity = light.f32("intensity").unwrap_or(1.0);
-      let node_light = match kind {
-        "point" => Some(Light::point(color, intensity)),
-        "spot" => Some(Light::spot(
+    if let Some(light) = &node.light {
+      let color = light.color.map(Vec3::from_array).unwrap_or(Vec3::ONE);
+      let intensity = light.intensity.unwrap_or(1.0);
+      let range = light.range.unwrap_or(0.0);
+      let node_light = match light.kind.unwrap_or(tabula::LightKindDef::Point) {
+        tabula::LightKindDef::Point => Light::point(color, intensity),
+        tabula::LightKindDef::Spot => Light::spot(
           color,
           intensity,
-          light.f32("inner").unwrap_or(15.0),
-          light.f32("outer").unwrap_or(30.0),
-          light.f32("range").unwrap_or(0.0),
-        )),
-        "directional" => Some(Light::directional(color, intensity)),
-        other => {
-          eprintln!(
-            "scene: unsupported light kind `{other}` on node `{}`, ignoring",
-            node.name
-          );
-          None
-        }
+          light.inner.unwrap_or(15.0),
+          light.outer.unwrap_or(30.0),
+          range,
+        ),
+        tabula::LightKindDef::Directional => Light::directional(color, intensity),
       };
-      if let Some(node_light) = node_light {
-        self.scene.entity_mut(index).unwrap().light = Some(node_light);
-      }
+      let mut node_light = node_light;
+      node_light.cast_shadows = light.cast_shadows;
+      node_light.shadow_far = light.shadow_far.unwrap_or(0.0);
+      self.scene.entity_mut(index).unwrap().light = Some(node_light);
     }
 
-    if let Some(model) = node.component("model") {
-      let model_path = model.str("path").ok_or_else(|| {
-        anyhow::anyhow!("node `{}` has a model component without a path", node.name)
-      })?;
-      self.add_gltf(&basis::asset(model_path), Some(index))?;
+    if let Some(model) = &node.model {
+      self.add_gltf(&basis::asset(&model.path), Some(index))?;
     }
 
-    if let Some(collider) = node.component("collider") {
+    if let Some(collider) = &node.collider {
       physics_nodes.push((index, collider.clone()));
     }
 
@@ -1029,72 +1066,56 @@ impl Engine {
   /// or from an explicit `size`/`radius`/`height` property.  Scene nodes are
   /// expected to sit under identity-transform parents; the synchronisation
   /// path still converts world space back to local space.
-  fn build_physics(&mut self, nodes: &[(usize, tabula::Props)], gravity: Vec3) -> Result<()> {
+  fn build_physics(&mut self, nodes: &[(usize, tabula::ColliderDef)], gravity: Vec3) -> Result<()> {
     // Force global transforms to be current before sampling them.
     self.scene.update(0.0);
 
     let mut physics = Physics::new(gravity);
     let mut bodies = Vec::with_capacity(nodes.len());
 
-    for (entity_index, props) in nodes {
+    for (entity_index, collider) in nodes {
       let Some(entity) = self.scene.entity(*entity_index) else {
         continue;
       };
-      let kind = match props.str("body").unwrap_or("dynamic") {
-        "static" => BodyKind::Static,
-        "kinematic" => BodyKind::Kinematic,
-        other => {
-          if other != "dynamic" {
-            eprintln!(
-              "scene: unknown body kind `{other}` on `{}`, using dynamic",
-              entity.name
-            );
-          }
-          BodyKind::Dynamic
-        }
+      let kind = match collider.body.unwrap_or(tabula::BodyKindDef::Dynamic) {
+        tabula::BodyKindDef::Static => BodyKind::Static,
+        tabula::BodyKindDef::Kinematic => BodyKind::Kinematic,
+        tabula::BodyKindDef::Dynamic => BodyKind::Dynamic,
       };
       let (scale, rotation, position) = entity.global_transform.to_scale_rotation_translation();
       let scale = scale.abs();
 
-      let shape = match props.str("shape").unwrap_or("box") {
-        "sphere" | "ball" => Shape::Ball {
-          radius: props
-            .f32("radius")
+      let shape = match collider.shape.unwrap_or(tabula::ShapeKindDef::Box) {
+        tabula::ShapeKindDef::Ball | tabula::ShapeKindDef::Sphere => Shape::Ball {
+          radius: collider
+            .radius
             .unwrap_or_else(|| scale.max_element() * 0.5),
         },
-        "capsule" => {
-          let radius = props
-            .f32("radius")
+        tabula::ShapeKindDef::Capsule => {
+          let radius = collider
+            .radius
             .unwrap_or_else(|| scale.x.min(scale.z) * 0.5);
-          let height = props.f32("height").unwrap_or(scale.y);
+          let height = collider.height.unwrap_or(scale.y);
           Shape::Capsule {
             radius,
             half_height: (height * 0.5 - radius).max(0.01),
           }
         }
-        "cylinder" => {
-          let radius = props
-            .f32("radius")
+        tabula::ShapeKindDef::Cylinder => {
+          let radius = collider
+            .radius
             .unwrap_or_else(|| scale.x.min(scale.z) * 0.5);
           Shape::Cylinder {
-            half_height: props.f32("height").unwrap_or(scale.y) * 0.5,
+            half_height: collider.height.unwrap_or(scale.y) * 0.5,
             radius,
           }
         }
-        other => {
-          if other != "box" {
-            eprintln!(
-              "scene: unknown collision shape `{other}` on `{}`, using a box",
-              entity.name
-            );
-          }
-          Shape::Box {
-            half_extents: props
-              .vec3("size")
-              .map(|size| size.abs() * 0.5)
-              .unwrap_or(scale * 0.5),
-          }
-        }
+        tabula::ShapeKindDef::Box => Shape::Box {
+          half_extents: collider
+            .size
+            .map(|size| Vec3::from_array(size).abs() * 0.5)
+            .unwrap_or(scale * 0.5),
+        },
       };
 
       let desc = BodyDesc {
@@ -1102,12 +1123,12 @@ impl Engine {
         shape,
         position,
         rotation,
-        friction: props.f32("friction").unwrap_or(0.7),
-        restitution: props.f32("restitution").unwrap_or(0.1),
-        gravity_scale: props.f32("gravity_scale").unwrap_or(1.0),
-        linear_damping: props.f32("linear_damping").unwrap_or(0.0),
-        angular_damping: props.f32("angular_damping").unwrap_or(0.05),
-        ccd: props.bool("ccd").unwrap_or(false),
+        friction: collider.friction.unwrap_or(0.7),
+        restitution: collider.restitution.unwrap_or(0.1),
+        gravity_scale: collider.gravity_scale.unwrap_or(1.0),
+        linear_damping: collider.linear_damping.unwrap_or(0.0),
+        angular_damping: collider.angular_damping.unwrap_or(0.05),
+        ccd: collider.ccd.unwrap_or(false),
       };
 
       bodies.push(PhysicsBody {
@@ -1669,16 +1690,16 @@ fn load_texture(
 fn resolve_mesh(
   primitive: &str,
   cube: &Rc<MeshAsset>,
-  meshes: &[tabula::Resource],
+  meshes: &[tabula::MeshDef],
 ) -> Option<Rc<MeshAsset>> {
   if primitive == "cube" {
     return Some(cube.clone());
   }
-  let Some(resource) = meshes.iter().find(|resource| resource.id == primitive) else {
+  let Some(def) = meshes.iter().find(|def| def.id == primitive) else {
     eprintln!("scene: unknown mesh `{primitive}`");
     return None;
   };
-  match resource.props.str("primitive").unwrap_or("cube") {
+  match def.primitive.as_deref().unwrap_or("cube") {
     "cube" => Some(cube.clone()),
     other => {
       eprintln!("scene: unknown mesh primitive `{other}` for `{primitive}`");

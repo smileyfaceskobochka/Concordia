@@ -1,120 +1,122 @@
 # tabula
 
-`crates/tabula/src/lib.rs` (646 lines) — the Concordia scene format parser. It is a pure parser that turns text scenes into a small IR, with no GPU or scene-graph knowledge; `nucleus` bridges the IR to `memoria`/`scaena`.
+`crates/tabula/src/lib.rs` — the Concordia scene format. Scenes are RON (Rust Object Notation) documents deserialized with `serde` into the typed structs in this crate. It is a pure parser with no GPU or scene-graph knowledge; `nucleus` bridges the typed IR to `memoria`/`scaena`/`physica`.
 
-## The `.cscn` v4 format
+## The RON scene format
 
-Version 4 is node-oriented for authoring and component-oriented for runtime data. A scene declares nested nodes (the tree used by the editor, serialization and relative transforms); each node carries component blocks (`transform`, `mesh`, `model`, `collider`, `light`) that become ECS components when the engine loads it.
+A scene file is a single `SceneDocument` value (the outer struct name is omitted, as is conventional for RON documents). Nodes form a tree via a `children` list; each node carries optional component structs (`transform`, `mesh`, `model`, `collider`, `light`) that become ECS components when the engine loads it.
 
-```text
-cscn 4
+```ron
+(
+  name: "Cornell Box",
 
-scene "Cornell Box" {
-  exposure = 1.0
-}
+  scene: (exposure: 1.25),
+  camera: (position: (0.0, 2.5, 2.3), target: (0.0, 2.4, 0.0), fov: 55.0),
+  environment: (
+    skybox: false,
+    lighting: false,
+    // Shadow configuration is authored here, not hard-coded in the engine:
+    shadows: true,
+    shadow_resolution: 2048,
+    cascade_fractions: [0.05, 0.2, 0.55, 1.0],
+  ),
 
-material "white" {
-  albedo = [0.73, 0.73, 0.73]
-  roughness = 0.85
-}
+  materials: [
+    (id: "white", shader: "pbr", albedo: (0.73, 0.73, 0.73, 1.0), roughness: 0.85),
+  ],
+  meshes: [ (id: "cube", primitive: "cube") ],
 
-node "Root" {
-  node "Floor" {
-    transform {
-      position = [0, -0.05, 0]
-      scale = [5.1, 0.1, 5.1]
-    }
-    mesh {
-      primitive = "cube"
-      material = "white"
-    }
-    collider {
-      body = static
-    }
-  }
-
-  node "Light" {
-    transform { position = [0, 4.86, 0.75] }
-    light {
-      kind = point
-      color = [1, 0.95, 0.88]
-      intensity = 35
-    }
-  }
-}
+  nodes: [
+    (name: "Root", children: [
+      (name: "Floor",
+        transform: (position: (0.0, -0.05, 0.0), scale: (5.1, 0.1, 5.1)),
+        mesh: (primitive: "cube", material: "white")),
+    ]),
+  ],
+)
 ```
 
 Syntax facts:
 
-- The file must start with the `cscn 4` header (`FORMAT_VERSION = 4`).
-- Blocks are `kind "Name" { ... }`; node children nest directly, so the hierarchy is visible in the file (no `parent="Path"` strings like v3).
-- Values are numbers, booleans (`true`/`false`), quoted strings with `\n` `\t` `\"` `\\` escapes, bare strings (`shader = pbr`, `body = static`), and bracketed vectors of 2–4 floats (`[x, y, z]`, `[r, g, b, a]`).
-- `#` and `//` start comments; quoting is respected, so `"A#B"` stays a name.
-- `key = value` lines are only valid inside a block.
+- The parser enables RON's `IMPLICIT_SOME` extension, so an `Option<T>` field is filled by a plain value (`exposure: 1.0`); `None` can still be written explicitly.
+- Vectors/colours are RON tuples: `(x, y, z)` maps to `[f32; 3]`, `(r, g, b, a)` to `[f32; 4]`. Variable-length lists (`cascade_fractions`) use square brackets `[a, b, c]`.
+- Bare identifiers work for enums: `body: static`, `kind: point`, `alpha: blend`.
+- Every struct uses `#[serde(deny_unknown_fields)]`, so a typo (`colliders:` instead of `collider:`) fails the load with the offending field name instead of silently falling back.
+- `//` and `/* */` comments are RON's own.
+- A scene with an empty `nodes` list is an error.
 
-## IR types
+## Typed IR
+
+Every struct below is `Deserialize + Debug` (and `deny_unknown_fields`). Field defaults mirror the engine's semantics; `Option<T>` fields are only applied when present.
 
 ```rust
-pub enum Value { Float(f32), Int(i64), Bool(bool), Str(String), Vector(Vec<f32>) }
-
-/// Unordered bag of properties with typed accessors.
-pub struct Props { /* values: HashMap<String, Value> */ }
-impl Props {
-  pub fn get(&self, key) -> Option<&Value>;
-  pub fn insert(&mut self, key, value);
-  pub fn str(&self, key) -> Option<&str>;
-  pub fn f32(&self, key) -> Option<f32>;      // Int accepted as f32
-  pub fn bool(&self, key) -> Option<bool>;
-  pub fn vec3(&self, key) -> Option<Vec3>;    // Vector with >= 3 components
-  pub fn color(&self, key) -> Option<[f32; 4]>; // 3 or 4 components
-  pub fn vec3_or_color(&self, key) -> Option<Vec3>;
-}
-
-pub struct Resource { pub id: String, pub props: Props }  // material / mesh block
-pub struct Component { pub kind: String, pub props: Props }
-pub struct SceneNode { pub name, pub props, pub components: Vec<Component>, pub children: Vec<SceneNode> }
+pub type Vec3 = [f32; 3];
 
 pub struct SceneDocument {
-  pub format: u32,
-  pub name: String,
-  pub scene: Props,        // exposure, background, ...
-  pub camera: Props,       // position, target, up, fov, near, far
-  pub environment: Props,  // skybox, lighting, ibl, gravity
-  pub materials: Vec<Resource>,
-  pub meshes: Vec<Resource>,
-  pub nodes: Vec<SceneNode>,
+  pub name: String,                 // default ""
+  pub scene: SceneSettings,         // exposure: Option<f32>, background: Option<Vec3>
+  pub camera: CameraDef,            // position/target/up: Option<Vec3>, fov/near/far: Option<f32>
+  pub environment: EnvironmentDef,  // see below
+  pub materials: Vec<MaterialDef>,  // { id, shader?, albedo?, *_map?, roughness?, metallic?,
+                                    //   emissive?, emissive_power?, normal_scale?, transmission?,
+                                    //   clearcoat?, clearcoat_roughness?, double_sided?,
+                                    //   alpha_cutoff?, alpha: Option<AlphaModeDef> }
+  pub meshes: Vec<MeshDef>,         // { id, primitive? }
+  pub nodes: Vec<NodeDef>,
 }
+
+pub struct EnvironmentDef {
+  pub skybox: bool,                    // display-only HDRI sky
+  pub lighting: bool,                  // HDRI contributes diffuse (SH9) + specular (mip) light
+  pub ibl: Option<f32>,                // specular IBL scale (default 1.0 when lighting)
+  pub ambient: Option<Vec3>,           // flat ambient fill override
+  pub gravity: Option<Vec3>,           // default (0, -9.81, 0)
+  // Scene-driven shadow configuration (no engine-side constants):
+  pub shadows: Option<bool>,           // default false
+  pub shadow_resolution: Option<u32>,  // directional cascade atlas (default 2048)
+  pub shadow_spot_resolution: Option<u32>,  // default 1024
+  pub shadow_point_resolution: Option<u32>, // default 1024
+  pub shadow_near: Option<f32>,        // default 0.05
+  pub cascade_fractions: Option<Vec<f32>>,  // default [0.05, 0.2, 0.55, 1.0]
+}
+
+pub struct TransformDef { position/rotation/scale/angular_velocity: Option<Vec3> }  // degrees
+pub struct NodeDef {
+  pub name: String,
+  pub visible: bool,                    // default true
+  pub transform: TransformDef,
+  pub mesh: Option<MeshRefDef>,         // { primitive?, material? }
+  pub model: Option<ModelDef>,          // { path } -> glTF import under the node
+  pub light: Option<LightDef>,          // { kind?, color?, intensity?, range?, inner?, outer?,
+                                        //   cast_shadows: bool (default true), shadow_far? }
+  pub collider: Option<ColliderDef>,    // { body?, shape?, friction?, restitution?, ... }
+  pub children: Vec<NodeDef>,
+}
+
+pub enum LightKindDef  { Directional, Point, Spot }
+pub enum AlphaModeDef  { Opaque, Mask, Blend }
+pub enum BodyKindDef   { Static, Dynamic, Kinematic }  // default Dynamic
+pub enum ShapeKindDef  { Box, Ball, Sphere, Capsule, Cylinder }  // default Box
 
 pub fn parse_str(source: &str) -> Result<SceneDocument>;
 pub fn parse_file(path: impl AsRef<Path>) -> Result<SceneDocument>;
 ```
 
-`SceneDocument::material(id)` / `mesh(id)` look up resources by name. Unknown top-level blocks and unknown component kinds are skipped with a warning rather than failing the parse; a scene with no `node` blocks is an error.
+`SceneDocument::material(id)` / `mesh(id)` look up resources by id.
 
-## Parser structure
+## History
 
-- A single pass over lines with a stack of `Section { kind, name, props, children }`; a `}` pops and attaches to the parent or the root list.
-- `build_document` maps top-level sections (`scene`, `camera`, `environment`, `material`, `mesh`, `node`); `build_node` recursively converts nested nodes and the five known component kinds.
-- Block names must be quoted strings; property keys must be ASCII identifiers.
-
-## Semantics consumed by `nucleus`
-
-- `scene`: `exposure`, `background`.
-- `environment`: `skybox` (display-only skybox node), `lighting` (whether the HDRI contributes diffuse/specular light — false means zero ambient, zero IBL), `ibl` (specular IBL scale), `gravity`.
-- `camera`: `position`, `target`, `up`, `fov`, `near`, `far`.
-- `material` resources: `shader`, `albedo` (colour), texture paths `albedo_map` / `normal_map` / `metallic_roughness_map` / `ao_map` / `emissive_map`, `roughness`, `metallic`, `emissive` (colour), `emissive_power`, `normal_scale`, `transmission`, `clearcoat`, `clearcoat_roughness`, `double_sided`, `alpha` (`opaque|mask|blend`), `alpha_cutoff`.
-- `mesh` resources: `primitive` (`cube`).
-- Node component blocks: `transform` (`position`, `rotation` in degrees, `scale`, `angular_velocity`), `mesh` (`primitive`, `material`), `model` (`path` → glTF import under the node), `light` (`kind = point`, `color`, `intensity`), `collider` (`body = static|dynamic|kinematic`, `shape = box|sphere|capsule|cylinder`, `size`/`radius`/`height`, `friction`, `restitution`, `gravity_scale`, `linear_damping`, `angular_damping`, `ccd`).
+Originally a hand-written `key = value` block parser (`.cscn` v4) with a dynamic `Props`/`Value` IR and typed accessors (`str`/`f32`/`bool`/`vec3`/`color`). It was replaced by RON + serde derive: the dynamic property bag became compile-time-checked structs, every component field became self-documenting, and unknown-key typos became hard errors instead of silent defaults.
 
 ## Tests
 
-Six unit tests in `crates/tabula/src/lib.rs:493-646`: value/component parsing, quoted `#` handling, missing header, unclosed blocks, out-of-block properties — and one that parses **both shipped scenes** (`assets/scenes/cornell_box.cscn`, `cornell_physics.cscn`), asserting exactly one positive point light each, so the format and the assets cannot drift apart silently.
+Six unit tests in `crates/tabula/src/lib.rs`: full document parsing (typed values, components, light/collider defs), defaults for omitted fields, unknown-field rejection, broken-RON rejection, missing-nodes rejection — and one that parses **both shipped scenes** (`assets/scenes/cornell_box.ron`, `cornell_physics.ron`), asserting exactly one positive point light each, so the format and the assets cannot drift apart silently.
 
 ## Interactions
 
-- `basis` — `Vec3` in `Props::vec3`.
-- `nucleus` — `setup_scene_from_file` maps the IR into materials (`memoria`), nodes (`scaena`) and colliders (`physica`).
+- `serde`/`ron` — deserialization only; no serialization yet (a `Serialize` derive is an easy add for editor round-trips).
+- `nucleus` — `setup_scene_from_file` maps the typed document into materials (`memoria`), nodes (`scaena`) and colliders (`physica`), and stores the `environment` shadow fields in its `ShadowConfig`.
 
 ## Constraints
 
-- `#![forbid(unsafe_code)]`; no I/O beyond `parse_file`'s `read_to_string`.
+- `#![forbid(unsafe_code)]`; no I/O beyond `parse_file`'s `read_to_string`; the crate no longer depends on `basis`.
