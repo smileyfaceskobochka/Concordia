@@ -1,0 +1,16 @@
+[package]
+name = "memoria"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+basis.workspace = true
+bytemuck.workspace = true
+forma.workspace = true
+glam.workspace = true
+gltf.workspace = true
+half.workspace = true
+image.workspace = true
+machina.workspace = true

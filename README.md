@@ -1,192 +1,92 @@
-# 🔥 Concordia Dev-Log (Kinda Sorta)
+# Concordia
 
-## 📅 Dev‑Log Entry: 25.03.26 - The Great CMake & vk-bootstrap Migration
+Concordia is a 3D rendering engine written in pure Rust on top of Vulkan, with one deliberate `unsafe` island in the `machina` crate where the driver API is touched. It renders PBR materials with image-based lighting, outputs HDR10 (SMPTE ST 2084 / PQ) or SDR, runs scenes authored as a node tree mirrored into a `hecs` ECS, simulates rigid bodies with Rapier, and exposes a live egui overlay and scene inspector. Scenes are text files in a Godot-flavoured `.cscn` format.
 
-Today, the entire foundation underwent a massive seismic shift. Meson was ripped out, and raw Vulkan initialization was purged in favor of a modern, streamlined, and highly robust architecture. The triangle no longer just sits there squashed—it spins dynamically, aspect-corrected, and time-driven.
+![screenshot](./26_03_26.png)
 
-<small>🫃 Building the engine, one struct at a time...</small>
+## Features
 
-### What Achieved
+- **HDR10 output** — swapchain is created as `A2B10G10R10_UNORM_PACK32` / `HDR10_ST2084_EXT` via `VK_EXT_swapchain_colorspace`, and Rec. 2020 / D65 / 1000 cd/m² metadata is advertised through `VK_EXT_hdr_metadata`. SDR sRGB is the default; `CONCORDIA_HDR=1` opts in.
+- **PBR** — Cook-Torrance BRDF (GGX distribution, Smith-Schlick geometry, Fresnel-Schlick), plus `KHR_materials_clearcoat` and `KHR_materials_transmission` (approximated with premultiplied alpha blending).
+- **IBL** — native equirectangular HDRI decoded to an RGBA16F texture with a full GPU mip chain; no cubemap bake. Specular IBL samples a roughness-selected mip; diffuse IBL comes from nine spherical-harmonic coefficients projected on the CPU; the small split-sum BRDF LUT (128², 512 Karis samples) is precomputed.
+- **Tone mapping** — exposure and ACES (Narkowicz) in a composite pass, encoding to sRGB or PQ (UI white pinned to 203 cd/m²).
+- **HDR pipeline** — the scene renders into an offscreen `R16G16B16A16_SFLOAT` target with a `D32_SFLOAT` depth buffer; the UI renders into its own sRGB target; a fullscreen composite pass tone maps and encodes into the swapchain.
+- **Two-layer scene** — an authoring node tree (names, local transforms, visibility, render resources, lights) mirrored into a `hecs` ECS (`NodeLink`, `LocalTransform`, `GlobalTransform`, `EcsParent`, `EcsChildren`, `Renderable`, `PointLight`) that handles transform propagation and render extraction.
+- **Physics** — Rapier rigid bodies (static/dynamic/kinematic) at a fixed 1/120 s timestep with an accumulator, driven by `collider` blocks in text scenes.
+- **Text scene format** — `.cscn` v4: nested nodes with `transform`, `mesh`, `model`, `collider` and `light` component blocks, plus flat `scene`, `camera`, `environment`, `material` and `mesh` resources.
+- **Debug overlay** — egui stats window (FPS, frame time, draw calls, vertices, camera, GPU, active output path, exposure/speed/sensitivity sliders) and a scene inspector (outliner, transforms, animation playback, material editing).
 
-#### 1. Pure CMake + Ninja Build System
-* **No more shell scripts or Meson:** Transitioned completely to a `CMakeLists.txt` driven by `CMakePresets.json`.
-* **One-command builds:** `cmake --build --preset run` gracefully handles configuring, building, shader compilation, and execution.
-* **Hermetic submodules:** `SDL3` and `vk-bootstrap` are now statically linked right from `third_party/`, ensuring guaranteed cross-platform reproducibility without system package hunting.
+## Architecture
 
-#### 2. vk-bootstrap Refactoring
-* Ripped out hundreds of lines of fragile Vulkan boilerplate.
-* Replaced with `vkb::InstanceBuilder`, `vkb::PhysicalDeviceSelector`, `vkb::DeviceBuilder`, and `vkb::SwapchainBuilder`.
-* The engine now handles API version bounds, validation layers, debug messengers, and optimal surface formats implicitly and safely.
+The engine is a Cargo workspace of small, single-purpose crates named in Latin:
 
-#### 3. Zero-Stdlib (Almost) & High-Precision Timing
-* Nuked `<fstream>`, `<chrono>`, and `<iostream>`.
-* Replaced file loading with `SDL_LoadFile`, logging with `SDL_Log`, and timing with `SDL_GetPerformanceCounter`.
-* Animation now uses double-precision time to prevent float drift over long sessions.
+| Crate | Purpose |
+| --- | --- |
+| [basis](./docs/crates/basis.md) | Math re-exports (`glam`) and asset path resolution. |
+| [petra](./docs/crates/petra.md) | `winit` window creation and accumulated keyboard/mouse input. |
+| [machina](./docs/crates/machina.md) | Vulkan wrapper — the **only** crate with `unsafe`: instance, device, swapchain, allocator, buffers, images, pipelines, descriptors, render targets. |
+| [forma](./docs/crates/forma.md) | `Vertex`/`MeshData` definitions and the procedural cube. |
+| [lumen](./docs/crates/lumen.md) | Named pipeline registry over SPIR-V embedded with `include_bytes!`. |
+| [vista](./docs/crates/vista.md) | First-person camera with the Vulkan-flipped projection. |
+| [scaena](./docs/crates/scaena.md) | Authoring node tree on top of a `hecs` ECS scene: transforms, lights, animation. |
+| [tabula](./docs/crates/tabula.md) | `.cscn` v4 text scene parser. |
+| [memoria](./docs/crates/memoria.md) | Asset manager: glTF import, textures, HDRI environment/IBL. |
+| [physica](./docs/crates/physica.md) | Safe Rapier physics wrapper with a fixed timestep. |
+| [vigil](./docs/crates/vigil.md) | egui stats window and scene inspector. |
+| [nucleus](./docs/crates/nucleus.md) | Engine loop and entry point; owns everything else. |
+| [xtask](./docs/crates/xtask.md) | Shader build tooling (Slang → SPIR-V). |
 
-#### 4. Rock-Solid Swapchains & Wayland Fixes
-* **Aspect-ratio correction:** Passed dynamically via Vulkan Push Constants so the triangle is no longer squashed.
-* **HiDPI/Wayland correctness:** Replaced logical window dimensions with `SDL_GetWindowSizeInPixels()` during swapchain creation to prevent resolution mismatches on scaling compositors.
-* **Safe Resizing:** Moved swapchain recreation out of the synchronous event loop and into the top of the `drawFrame` boundary using a deferred `needsResize` flag.
+Every crate starts with `#![forbid(unsafe_code)]` except `machina`, where `ash` calls and raw GPU handles live behind safe RAII wrappers.
 
-#### 5. The Latin Architecture (Phase 1 Complete)
-* Extracted the monolithic `main.cpp` into a clean, modular namespace architecture.
-* **`Petra::Window`**: Manages the SDL3 window, OS events, and Vulkan surface.
-* **`Render::Context`**: Owns Vulkan initialization, queues, and swapchain recreation via `vk-bootstrap`.
-* **`Vigil::Overlay`**: Encapsulates `imgui` integration across SDL3 and Vulkan backends.
-* **`Nucleus::Engine`**: The irreducible center. Owns the render loop, pipeline, and sync primitives.
-* `main.cpp` is now a 10-line file that just instantiates `Nucleus::Engine` and runs.
+## Build & run
 
-<small>The triangle spins, therefore I am.</small>
+```sh
+cargo run -p nucleus --release
+```
 
----
+Debug builds are slow — the workspace sets all third-party dependencies to `opt-level = 3` in the dev profile to keep asset decoding and physics usable, but a release build of the engine itself is recommended.
 
-### 🫃 Next on My Course
+Run a text scene instead of the built-in demo:
 
-#### 1. Vertex & Index Buffers (Memory & Form)
-* Introduce `VulkanMemoryAllocator` (VMA) as a submodule.
-* Start loading arbitrary geometry (vertices with positions and colors) using VMA-backed `VkBuffer`s.
-* Abstract a `Mesh` structure to handle vertex inputs.
+```sh
+CONCORDIA_SCENE=assets/scenes/cornell_box.cscn cargo run -p nucleus --release
+```
 
-#### 3. 3D Math & Uniform Buffers
-* Integrate `glm` for vector and matrix math.
-* Implement a `Camera` class (View/Projection matrices).
-* Pass the MVP (Model-View-Projection) data to the shaders via Uniform Buffers instead of just relying on Push Constants.
+Environment variables:
 
-#### 4. Depth Buffering & 3D Rendering
-* Introduce a depth attachment to the RenderPass.
-* Migrate from a 2D rotating triangle to proper 3D cubes with perspective projection.
+| Variable | Effect |
+| --- | --- |
+| `CONCORDIA_SCENE` | Path (relative to `assets/`) of a `.cscn` v4 scene; unset runs the built-in demo. |
+| `CONCORDIA_HDR=1` | Request the HDR10 PQ swapchain instead of SDR sRGB. |
+| `CONCORDIA_HDRI` | Override the HDRI path used for the skybox and IBL. |
+| `CONCORDIA_ASSETS_DIR` | Override the asset directory (defaults to the repo's `assets/`). |
+| `CONCORDIA_NO_UI` | Hide the egui overlay. |
 
----
+## Shaders
 
-## 📅 Dev‑Log Entry: 25.03.26 (Night) - Dimensions & Textures
+Shader sources are [Slang](https://shader-slang.com/) files in `assets/shaders/slang/`. They are compiled to SPIR-V with:
 
-With the foundation solid, the engine expanded into the third dimension and underwent a serious dependency detox. The squashed triangle is officially dead; long live the spinning, depth-tested cube.
+```sh
+cargo run -p xtask -- shaders        # rebuild
+cargo run -p xtask -- shaders --check  # verify committed SPIR-V is current
+```
 
-<small>📦 Allocating the future, one texel at a time...</small>
+This requires `slangc` on `PATH` (or in `$SLANGC`). The compiled `.spv` files are committed to the repository and embedded into the `lumen` crate with `include_bytes!`, so a plain `cargo build` needs no shader compiler. Matrices are compiled with column-major layout.
 
-### What Achieved
+## Requirements
 
-#### 1. VMA & Resource Management (`Memoria`)
-* **Submodule Integration:** Fully integrated `VulkanMemoryAllocator` (VMA).
-* **Unified Allocation:** All buffers (Vertex, Index) and Images are now managed via `Memoria::Allocator`, providing stable GPU memory management with minimal overhead.
+- Vulkan 1.1 capable GPU and driver (swapchain, WSI extensions; `VK_EXT_hdr_metadata` optional).
+- Rust toolchain with the 2024 edition (stable recent enough).
+- `slangc` only when regenerating shaders — not needed for building or running.
 
-#### 2. 3D Engine Core (`Vista`, `Forma`)
-* **Perspective Camera:** Implemented `Vista::Camera` to handle View and Projection matrices.
-* **Depth Testing:** Added a depth buffer and configured the pipeline to handle occlusion, finally making 3D geometry look correct.
-* **Mesh Abstraction:** `Forma::Mesh` now supports UV coordinates and includes a primitive generator for spinning cubes.
+## Documentation
 
-#### 3. stb_image Detox & Pathing
-* **Purged SDL_image:** Ripped out the complex `SDL_image` dependency and replaced it with the lightweight, header-only `stb_image.h`.
-* **Centralized Assets:** Reorganized the build system to output compiled SPIR-V shaders directly to `assets/shaders/compiled/`.
-* **Robust Pathing:** Introduced the `CONCORDIA_ASSETS_DIR` compile-time macro, allowing the engine to reliably find textures and shaders regardless of the working directory.
+- [docs/devlog.md](./docs/devlog.md) — the historical development log.
+- [docs/crates/](./docs/crates/) — one document per crate.
 
-#### 4. Modern Pipeline Integration (`Lumen`)
-* Extended `Lumen::Pipeline` to support `VkDescriptorSetLayout`, enabling the wiring of combined image samplers.
-* Synchronized descriptor set updates with the texture loading lifecycle.
+## Roadmap
 
-<small>The cube spins in depth, though its colors remain a mystery for now.</small>
-
----
-
-#### Texture Pipeline — Fixed (Three Root Causes)
-* **Missing UVs in OBJ:** `cube.obj` had no `vt` entries at all. `fast_obj` silently returned `(0.0, 0.0)` for every vertex, making every face sample the same single grey texel. Added proper `vt` entries with per-face UV assignments.
-* **Wrong image format:** Texture was declared as `VK_FORMAT_R8G8B8A8_UNORM` during debugging. PNG stores sRGB data — sampling linearly skips gamma correction, making everything look flat and desaturated. Restored `VK_FORMAT_R8G8B8A8_SRGB`.
-* **Dark vertex tint:** Some cube vertices had colors as low as `{0.1, 0.1, 0.1}`. The shader computes `texture * vertexColor`, so dark vertices washed out entire faces. Set all to white `{1.0, 1.0, 1.0}`.
-
-<small>The cube finally has a face. And it looks great.</small>
-
----
-
-> 💡 **Future Me:** Try Slang for shaders — compiles to SPIR-V/HLSL/GLSL/Metal, designed for large shader codebases with modules and generics. Unreal 5.5 adopted it. Overkill now, relevant when shader count grows.
-
----
-
-## 📅 Dev‑Log Entry: 25.03.26 (Late Night) - Skybox, PBR & The Material Mystery
-
-The engine gains a sky. The engine gains physically-based materials. The engine gains a deep appreciation for how many ways a GLB file can silently give you wrong data.
-
-<small>🌅 The sky is real. The materials are... getting there.</small>
-
-### What Achieved
-
-#### 1. Skybox Pipeline
-* Implemented a dedicated skybox render pass in `Nucleus::Engine::drawFrame` — rendered before scene geometry with depth writes disabled.
-* Added `skybox_vert.glsl` / `skybox_frag.glsl` to `Lumen::ShaderRegistry` as a named pipeline.
-* HDR equirectangular loading via `stbi_loadf` extended into `Memoria::AssetManager`.
-* Equirectangular → Cubemap conversion handled offline via `cmft`; baked cubemap shipped as an engine asset.
-
-#### 2. Ambient IBL — Working
-* Diffuse irradiance map precomputed offline and sampled as the ambient lighting term.
-* The scene now responds to environment color — no more flat uniform ambient.
-* Skybox and irradiance map share the same HDR source, processed into separate cubemap assets.
-
-#### 3. PBR Foundation (`Lumen`, Shaders)
-* Replaced Blinn-Phong with Cook-Torrance BRDF in `frag.glsl`.
-  * **D:** Trowbridge-Reitz GGX normal distribution.
-  * **G:** Smith's method with Schlick-GGX geometry term.
-  * **F:** Schlick's Fresnel approximation.
-* Push constants extended to 128 bytes — MVP matrices and material properties (`baseColor`, `roughness`, `metallic`) in a single call.
-* `blinn_phong` pipeline retained in `Lumen::ShaderRegistry` for comparison and fallback.
-
-#### 4. GLB Material Loading — In Progress 🟡
-* `cgltf` integrated for GLTF 2.0 / GLB loading in `Forma::Mesh`.
-* Base color texture extraction working correctly.
-* **Known issue:** Roughness and metallic channels falling back to white — `cgltf_material` values appear correct on extraction but are not reaching the shader correctly. Root cause not yet isolated — likely a descriptor binding slot mismatch or push constant packing error.
-
-<small>The sky is beautiful. The cube is confused about what it's made of.</small>
-
----
-
-### 🫃 Next Session
-
-#### 1. HDRI Upgrade
-* Source higher quality HDRIs from [Poly Haven](https://polyhaven.com/hdris) (CC0).
-* Good candidates: `autumn_field`, `kloofendal_48d_partly_cloudy`, `venice_sunset`.
-* Rebake cubemap + irradiance map via `cmft` for each new HDRI.
-* A gold cube (`metallic=1.0, roughness=0.0`) under a quality outdoor HDRI is the screenshot milestone.
-
-#### 2. Full PBR Texture Stack (Phase 6.5 Foundation)
-* `Forma::Material` is missing several slots that GLB provides — wire them up while `cgltf` is already integrated:
-  * **Normal map** (`binding=1`) — required for correct BRDF on complex geometry, face normals alone look flat.
-  * **Metallic/Roughness map** (`binding=2`) — G channel = roughness, B channel = metallic. Separate from albedo.
-  * **Ambient Occlusion map** (`binding=3`) — multiply against diffuse term.
-  * **Emissive map** (`binding=4`) — additive on top of lighting result.
-* Update `Lumen::Pipeline` descriptor set layout to accommodate all five bindings.
-* Update `assets/shaders/frag.glsl` to sample each slot with correct fallback values when unbound (white for albedo/AO, `vec2(0.5, 0.0)` for metallic/roughness, black for emissive).
-
-#### 3. Texture Inspector in `Vigil`
-* Dropdown per material slot: Albedo, Normal, Metallic/Roughness, AO, Emissive.
-* `ImGui::Image()` thumbnail for each bound texture — will make the PBR channel bug immediately visible without log diving.
-* Show raw scalar values (`roughness`, `metallic`, `baseColor`) alongside texture thumbnails.
-* "No texture" placeholder when a slot is unbound — grey checkerboard.
-
-#### 4. Vigil Debug Additions
-* **GBuffer / channel visualizer** — toggle to isolate albedo, normals, metallic, roughness, depth individually. Essential for diagnosing any remaining PBR issues after the fix.
-* **Normal visualizer** — render normals as RGB colors directly, immediately catches broken normal map imports from GLB.
-* **IBL contribution toggle** — switch between ambient only, diffuse IBL only, specular IBL only, and combined. Isolates lighting bugs fast.
-* **Light controls panel** — direction, color, and intensity sliders for the directional light. Currently requires a recompile to adjust.
-* **Frame time graph** — scrolling `ImGui::PlotLines` of the last 128 frames. Establish a performance baseline before Phase 7 ECS changes the entity model.
-* **Console/log panel** — redirect `SDL_Log` output into a scrollable Vigil window with color-coded severity. `BigBlueTerm` font for this panel specifically.
-
----
-
-## 📅 Dev-Log Entry: 26.03.26 - PBR Actually Works (No Really This Time)
-
-The material system is no longer gaslighting me. GLTF PBR is now functionally correct, and the engine finally renders assets that look like they belong.
-
-<small>It was not Vulkan. It was never Vulkan.</small>
-
-### What Achieved
-
-#### 1. GLTF PBR - FIXED 
-* **Root cause:** Tangent data mismatch + missing handedness (`w`) component.
-* GLTF provides tangents as **vec4 (xyz + handedness)**, but the engine was:
-  * Uploading only **vec3**
-  * Losing the **bitangent sign**
-* Shader expected `fragTangent.w` → got garbage → **broken TBN matrix → lighting artifacts / black shading**
-
-![26.03.26](./26_03_26.png)
-
-> 💡 **Future Me:** Check out JoltPhysics when you're ready.
-
-> 💡 **Future Me:** Check out [cmrc](https://github.com/vector-of-bool/cmrc) for embedding assets in the engine executable (like Godot).
+- **Multi-light architecture and shadow mapping** — light arrays in the global UBO, cascaded shadow maps for the directional path and cube maps for point lights.
+- **GPU resource table** — generational handles for meshes/materials/textures, GPU instancing and frustum culling; this also unlocks `Send + Sync` scene components (see `Renderable` in `scaena`).
+- **Post-processing and antialiasing** — MSAA, TAA, bloom and SSAO in the composite chain.
+- **Asset streaming** — asynchronous loading off the first-frame critical path, plus BCn/KTX2 compressed textures.

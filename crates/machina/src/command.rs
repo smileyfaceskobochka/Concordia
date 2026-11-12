@@ -1,0 +1,381 @@
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, bail};
+use ash::vk;
+
+use crate::{Buffer, DescriptorSet, Gpu, Pipeline, TIMEOUT};
+
+/// Result of acquiring a swapchain image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcquireStatus {
+  Image(u32),
+  Suboptimal(u32),
+  OutOfDate,
+}
+
+/// A Vulkan command pool.
+pub struct CommandPool {
+  gpu: Arc<Gpu>,
+  raw: vk::CommandPool,
+}
+
+impl CommandPool {
+  pub fn new(gpu: Arc<Gpu>, flags: vk::CommandPoolCreateFlags) -> Result<Self> {
+    let info = vk::CommandPoolCreateInfo::default()
+      .queue_family_index(gpu.queue_family())
+      .flags(flags);
+    let raw = unsafe { gpu.device().create_command_pool(&info, None) }
+      .context("failed to create command pool")?;
+    Ok(Self { gpu, raw })
+  }
+
+  pub fn raw(&self) -> vk::CommandPool {
+    self.raw
+  }
+
+  pub fn allocate(&self, count: u32) -> Result<Vec<CommandBuffer>> {
+    let info = vk::CommandBufferAllocateInfo::default()
+      .command_pool(self.raw)
+      .level(vk::CommandBufferLevel::PRIMARY)
+      .command_buffer_count(count);
+    let raw = unsafe { self.gpu.device().allocate_command_buffers(&info) }
+      .context("failed to allocate command buffers")?;
+    Ok(
+      raw
+        .into_iter()
+        .map(|raw| CommandBuffer::new(self.gpu.clone(), raw))
+        .collect(),
+    )
+  }
+}
+
+impl Drop for CommandPool {
+  fn drop(&mut self) {
+    unsafe { self.gpu.device().destroy_command_pool(self.raw, None) };
+  }
+}
+
+/// A primary command buffer allocated from a [`CommandPool`].
+pub struct CommandBuffer {
+  gpu: Arc<Gpu>,
+  raw: vk::CommandBuffer,
+}
+
+impl CommandBuffer {
+  pub fn raw(&self) -> vk::CommandBuffer {
+    self.raw
+  }
+
+  pub fn reset(&self) -> Result<()> {
+    unsafe {
+      self
+        .gpu
+        .device()
+        .reset_command_buffer(self.raw, vk::CommandBufferResetFlags::empty())
+    }
+    .context("failed to reset command buffer")
+  }
+
+  pub fn begin(&self, one_time_submit: bool) -> Result<()> {
+    let flags = if one_time_submit {
+      vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
+    } else {
+      vk::CommandBufferUsageFlags::empty()
+    };
+    let info = vk::CommandBufferBeginInfo::default().flags(flags);
+    unsafe { self.gpu.device().begin_command_buffer(self.raw, &info) }
+      .context("failed to begin command buffer")
+  }
+
+  pub fn end(&self) -> Result<()> {
+    unsafe { self.gpu.device().end_command_buffer(self.raw) }
+      .context("failed to end command buffer")
+  }
+
+  pub fn begin_render_pass(
+    &self,
+    render_pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    extent: vk::Extent2D,
+    color: [f32; 4],
+    depth: f32,
+  ) {
+    let clears = [
+      vk::ClearValue {
+        color: vk::ClearColorValue { float32: color },
+      },
+      vk::ClearValue {
+        depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 },
+      },
+    ];
+    self.begin_render_pass_with_clears(render_pass, framebuffer, extent, &clears);
+  }
+
+  /// Begin a render pass with a single colour attachment (no depth).
+  pub fn begin_render_pass_color(
+    &self,
+    render_pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    extent: vk::Extent2D,
+    color: [f32; 4],
+  ) {
+    let clears = [vk::ClearValue {
+      color: vk::ClearColorValue { float32: color },
+    }];
+    self.begin_render_pass_with_clears(render_pass, framebuffer, extent, &clears);
+  }
+
+  fn begin_render_pass_with_clears(
+    &self,
+    render_pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    extent: vk::Extent2D,
+    clears: &[vk::ClearValue],
+  ) {
+    let info = vk::RenderPassBeginInfo::default()
+      .render_pass(render_pass)
+      .framebuffer(framebuffer)
+      .render_area(vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent,
+      })
+      .clear_values(clears);
+    unsafe {
+      self
+        .gpu
+        .device()
+        .cmd_begin_render_pass(self.raw, &info, vk::SubpassContents::INLINE);
+    }
+  }
+
+  pub fn end_render_pass(&self) {
+    unsafe { self.gpu.device().cmd_end_render_pass(self.raw) };
+  }
+
+  pub fn set_viewport(&self, extent: vk::Extent2D) {
+    let viewport = vk::Viewport {
+      x: 0.0,
+      y: 0.0,
+      width: extent.width as f32,
+      height: extent.height as f32,
+      min_depth: 0.0,
+      max_depth: 1.0,
+    };
+    unsafe {
+      self
+        .gpu
+        .device()
+        .cmd_set_viewport(self.raw, 0, std::slice::from_ref(&viewport));
+    }
+  }
+
+  pub fn set_scissor(&self, extent: vk::Extent2D) {
+    let scissor = vk::Rect2D {
+      offset: vk::Offset2D { x: 0, y: 0 },
+      extent,
+    };
+    unsafe {
+      self
+        .gpu
+        .device()
+        .cmd_set_scissor(self.raw, 0, std::slice::from_ref(&scissor));
+    }
+  }
+
+  pub fn bind_pipeline(&self, pipeline: &Pipeline) {
+    unsafe {
+      self.gpu.device().cmd_bind_pipeline(
+        self.raw,
+        vk::PipelineBindPoint::GRAPHICS,
+        pipeline.raw(),
+      );
+    }
+  }
+
+  pub fn bind_descriptor_sets(&self, pipeline: &Pipeline, first_set: u32, sets: &[&DescriptorSet]) {
+    let raw: Vec<vk::DescriptorSet> = sets.iter().map(|set| set.raw()).collect();
+    unsafe {
+      self.gpu.device().cmd_bind_descriptor_sets(
+        self.raw,
+        vk::PipelineBindPoint::GRAPHICS,
+        pipeline.layout(),
+        first_set,
+        &raw,
+        &[],
+      );
+    }
+  }
+
+  pub fn push_constants(
+    &self,
+    pipeline: &Pipeline,
+    stages: vk::ShaderStageFlags,
+    offset: u32,
+    data: &[u8],
+  ) {
+    unsafe {
+      self
+        .gpu
+        .device()
+        .cmd_push_constants(self.raw, pipeline.layout(), stages, offset, data);
+    }
+  }
+
+  pub fn bind_vertex_buffer(&self, buffer: &Buffer) {
+    unsafe {
+      self
+        .gpu
+        .device()
+        .cmd_bind_vertex_buffers(self.raw, 0, &[buffer.raw()], &[0]);
+    }
+  }
+
+  pub fn bind_index_buffer(&self, buffer: &Buffer) {
+    unsafe {
+      self
+        .gpu
+        .device()
+        .cmd_bind_index_buffer(self.raw, buffer.raw(), 0, vk::IndexType::UINT32);
+    }
+  }
+
+  pub fn draw(&self, vertex_count: u32) {
+    unsafe {
+      self.gpu.device().cmd_draw(self.raw, vertex_count, 1, 0, 0);
+    }
+  }
+
+  pub fn draw_indexed(&self, index_count: u32) {
+    unsafe {
+      self
+        .gpu
+        .device()
+        .cmd_draw_indexed(self.raw, index_count, 1, 0, 0, 0);
+    }
+  }
+}
+
+// Kept in a separate field to avoid a second argument on every recording call.
+impl CommandBuffer {
+  pub(crate) fn new(gpu: Arc<Gpu>, raw: vk::CommandBuffer) -> Self {
+    Self { gpu, raw }
+  }
+}
+
+/// A binary semaphore.
+pub struct Semaphore {
+  gpu: Arc<Gpu>,
+  raw: vk::Semaphore,
+}
+
+impl Semaphore {
+  pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
+    let info = vk::SemaphoreCreateInfo::default();
+    let raw = unsafe { gpu.device().create_semaphore(&info, None) }
+      .context("failed to create semaphore")?;
+    Ok(Self { gpu, raw })
+  }
+
+  pub fn raw(&self) -> vk::Semaphore {
+    self.raw
+  }
+}
+
+impl Drop for Semaphore {
+  fn drop(&mut self) {
+    unsafe { self.gpu.device().destroy_semaphore(self.raw, None) };
+  }
+}
+
+/// A fence.
+pub struct Fence {
+  gpu: Arc<Gpu>,
+  raw: vk::Fence,
+}
+
+impl Fence {
+  pub fn new(gpu: Arc<Gpu>, signaled: bool) -> Result<Self> {
+    let flags = if signaled {
+      vk::FenceCreateFlags::SIGNALED
+    } else {
+      vk::FenceCreateFlags::empty()
+    };
+    let info = vk::FenceCreateInfo::default().flags(flags);
+    let raw =
+      unsafe { gpu.device().create_fence(&info, None) }.context("failed to create fence")?;
+    Ok(Self { gpu, raw })
+  }
+
+  pub fn raw(&self) -> vk::Fence {
+    self.raw
+  }
+
+  pub fn wait(&self) -> Result<()> {
+    let fences = [self.raw];
+    unsafe { self.gpu.device().wait_for_fences(&fences, true, TIMEOUT) }
+      .context("failed to wait for fence")
+  }
+
+  pub fn wait_timeout(&self, timeout: u64) -> Result<bool> {
+    let fences = [self.raw];
+    match unsafe { self.gpu.device().wait_for_fences(&fences, true, timeout) } {
+      Ok(()) => Ok(true),
+      Err(vk::Result::TIMEOUT) => Ok(false),
+      Err(err) => bail!("failed to wait for fence: {err:?}"),
+    }
+  }
+
+  pub fn reset(&self) -> Result<()> {
+    let fences = [self.raw];
+    unsafe { self.gpu.device().reset_fences(&fences) }.context("failed to reset fence")
+  }
+}
+
+impl Drop for Fence {
+  fn drop(&mut self) {
+    unsafe { self.gpu.device().destroy_fence(self.raw, None) };
+  }
+}
+
+/// Per-frame synchronization primitives.
+pub struct SyncObjects {
+  pub(crate) image_available: Vec<Semaphore>,
+  pub(crate) render_finished: Vec<Semaphore>,
+  pub(crate) in_flight: Vec<Fence>,
+}
+
+impl SyncObjects {
+  pub fn new(gpu: &Arc<Gpu>, frames: usize) -> Result<Self> {
+    let mut image_available = Vec::with_capacity(frames);
+    let mut render_finished = Vec::with_capacity(frames);
+    let mut in_flight = Vec::with_capacity(frames);
+
+    for _ in 0..frames {
+      image_available.push(Semaphore::new(gpu.clone())?);
+      render_finished.push(Semaphore::new(gpu.clone())?);
+      in_flight.push(Fence::new(gpu.clone(), true)?);
+    }
+
+    Ok(Self {
+      image_available,
+      render_finished,
+      in_flight,
+    })
+  }
+
+  pub fn len(&self) -> usize {
+    self.in_flight.len()
+  }
+
+  pub fn image_available(&self, frame: usize) -> Option<&Semaphore> {
+    self.image_available.get(frame)
+  }
+
+  pub fn render_finished(&self, frame: usize) -> Option<&Semaphore> {
+    self.render_finished.get(frame)
+  }
+
+  pub fn in_flight(&self, frame: usize) -> Option<&Fence> {
+    self.in_flight.get(frame)
+  }
+}

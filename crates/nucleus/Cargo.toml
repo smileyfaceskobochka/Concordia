@@ -1,6 +1,21 @@
 [package]
 name = "nucleus"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+basis.workspace = true
+bytemuck.workspace = true
+forma.workspace = true
+glam.workspace = true
+lumen.workspace = true
+machina.workspace = true
+memoria.workspace = true
+petra.workspace = true
+physica.workspace = true
+scaena.workspace = true
+tabula.workspace = true
+vigil.workspace = true
+vista.workspace = true
