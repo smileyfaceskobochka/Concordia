@@ -39,19 +39,25 @@
 //! Vector values are RON tuples `(x, y, z)`; colours are four components.
 //! Unknown fields are rejected (`deny_unknown_fields`), so a typo in a scene
 //! fails the load with the offending key instead of silently falling back.
+//!
+//! Every type also derives `Serialize`, so documents can be written back out
+//! with [`save_str`]/[`save_file`] — this is how the vigil inspector saves
+//! edited scenes.  Standalone material files (`.mat.ron`) use the separate
+//! [`StandaloneMaterial`] struct, which carries the material fields without
+//! the scene-internal `id`.
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Top-level units: three floats.
 pub type Vec3 = [f32; 3];
 
 /// The full scene document; the outermost RON value of a scene file.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneDocument {
   /// Display name, used by the overlay title.
@@ -88,7 +94,7 @@ impl SceneDocument {
 }
 
 /// Scene-wide settings (`scene:` block).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneSettings {
   /// Tone-mapping exposure (composite pass).
@@ -99,7 +105,7 @@ pub struct SceneSettings {
 
 /// Initial camera (`camera:` block).  `position` and `target` are required
 /// together; rotations come from `look_at`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraDef {
   pub position: Option<Vec3>,
@@ -113,7 +119,7 @@ pub struct CameraDef {
 
 /// Environment (`environment:` block): sky, lighting and — authorable, not
 /// hard-coded — shadow configuration.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentDef {
   /// Render the HDRI as the sky background.
@@ -146,7 +152,7 @@ pub struct EnvironmentDef {
 }
 
 /// A material resource.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialDef {
   pub id: String,
@@ -177,7 +183,7 @@ pub struct MaterialDef {
   pub alpha: Option<AlphaModeDef>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AlphaModeDef {
   Opaque,
@@ -186,7 +192,7 @@ pub enum AlphaModeDef {
 }
 
 /// A mesh resource.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshDef {
   pub id: String,
@@ -195,7 +201,7 @@ pub struct MeshDef {
 }
 
 /// Per-node transform.  All fields optional; missing means identity.
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransformDef {
   /// World-space position (local, under the parent's transform).
@@ -208,7 +214,7 @@ pub struct TransformDef {
 }
 
 /// The mesh component of a node.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshRefDef {
   /// Either a procedural primitive or the id of a top-level `meshes` entry.
@@ -218,7 +224,7 @@ pub struct MeshRefDef {
 }
 
 /// glTF model import into the node's children.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelDef {
   /// glTF/GLB path, relative to the assets directory.
@@ -226,7 +232,7 @@ pub struct ModelDef {
 }
 
 /// Light component: kind plus the parameters each kind uses.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LightDef {
   /// Light kind.  Default `point`.
@@ -248,7 +254,7 @@ pub struct LightDef {
   pub shadow_far: Option<f32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LightKindDef {
   Directional,
@@ -257,7 +263,7 @@ pub enum LightKindDef {
 }
 
 /// Collider component: one Rapier body per node.
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColliderDef {
   /// Body kind.  Default `dynamic`.
@@ -279,7 +285,7 @@ pub struct ColliderDef {
   pub height: Option<f32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BodyKindDef {
   Static,
@@ -288,7 +294,7 @@ pub enum BodyKindDef {
   Kinematic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShapeKindDef {
   #[default]
@@ -300,7 +306,7 @@ pub enum ShapeKindDef {
 }
 
 /// An authoring node.  Children are nested in the `children` list.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeDef {
   pub name: String,
@@ -321,15 +327,19 @@ fn yes() -> bool {
   true
 }
 
+/// The RON options shared by parsing and saving.  `IMPLICIT_SOME` lets scene
+/// authors write plain values (`exposure: 1.0`) for `Option<T>` fields; using
+/// the same extension when serializing keeps saved scenes in that style
+/// instead of wrapping every value in `Some(...)`.
+fn ron_options() -> ron::Options {
+  ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+}
+
 /// Parse a scene from a RON string.
 pub fn parse_str(source: &str) -> Result<SceneDocument> {
-  // `IMPLICIT_SOME` lets scene authors write plain values (`exposure: 1.0`)
-  // for `Option<T>` fields — the explicit `Some(...)`/`None` wrappers stay
-  // available for the rare case where they are wanted.
-  let parser = ron::Options::default()
-    .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
-  let document: SceneDocument =
-    parser.from_str(source).map_err(|error| anyhow!("invalid scene: {error}"))?;
+  let document: SceneDocument = ron_options()
+    .from_str(source)
+    .map_err(|error| anyhow!("invalid scene: {error}"))?;
   if document.nodes.is_empty() {
     bail!("scene contains no nodes");
   }
@@ -342,6 +352,180 @@ pub fn parse_file(path: impl AsRef<Path>) -> Result<SceneDocument> {
   let source = std::fs::read_to_string(path)
     .with_context(|| format!("failed to read scene {}", path.display()))?;
   parse_str(&source).with_context(|| format!("failed to parse scene {}", path.display()))
+}
+
+/// Serialize a scene to a pretty RON string.
+pub fn save_str(document: &SceneDocument) -> Result<String> {
+  ron_options()
+    .to_string_pretty(document, ron::ser::PrettyConfig::default())
+    .map_err(|error| anyhow!("failed to serialize scene: {error}"))
+}
+
+/// Write a scene document to disk as pretty RON.
+pub fn save_file(document: &SceneDocument, path: impl AsRef<Path>) -> Result<()> {
+  let path = path.as_ref();
+  let source = save_str(document)?;
+  std::fs::write(path, source).with_context(|| format!("failed to write scene {}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// Standalone material files (`.mat.ron`)
+// ---------------------------------------------------------------------------
+
+/// A material as stored in a standalone `.mat.ron` file.
+///
+/// This mirrors the fields of [`MaterialDef`] minus the required resource
+/// `id`: standalone files take their id from the file name (`bricks.mat.ron`
+/// means id `bricks`), so flattening `MaterialDef` — whose `id` is required —
+/// would not work.  The field list must stay in sync with [`MaterialDef`].
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandaloneMaterial {
+  /// Optional explicit resource id; usually omitted because the file name
+  /// carries it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub id: Option<String>,
+  /// Pipeline name (`pbr`, `unlit`, ...).  Default `pbr`.
+  pub shader: Option<String>,
+  /// Base colour factor.
+  pub albedo: Option<[f32; 4]>,
+  /// Texture paths, relative to the assets directory.
+  pub albedo_map: Option<String>,
+  pub normal_map: Option<String>,
+  pub metallic_roughness_map: Option<String>,
+  pub ao_map: Option<String>,
+  pub emissive_map: Option<String>,
+  /// Emissive colour factor.
+  pub emissive: Option<Vec3>,
+  /// Emissive strength multiplier.
+  pub emissive_power: Option<f32>,
+  pub roughness: Option<f32>,
+  pub metallic: Option<f32>,
+  pub normal_scale: Option<f32>,
+  pub transmission: Option<f32>,
+  pub clearcoat: Option<f32>,
+  pub clearcoat_roughness: Option<f32>,
+  pub double_sided: Option<bool>,
+  /// Alpha-as-coverage threshold.
+  pub alpha_cutoff: Option<f32>,
+  /// Alpha interpretation: `opaque`, `mask` or `blend`.
+  pub alpha: Option<AlphaModeDef>,
+}
+
+impl From<&MaterialDef> for StandaloneMaterial {
+  fn from(def: &MaterialDef) -> Self {
+    Self {
+      id: None,
+      shader: def.shader.clone(),
+      albedo: def.albedo,
+      albedo_map: def.albedo_map.clone(),
+      normal_map: def.normal_map.clone(),
+      metallic_roughness_map: def.metallic_roughness_map.clone(),
+      ao_map: def.ao_map.clone(),
+      emissive_map: def.emissive_map.clone(),
+      emissive: def.emissive,
+      emissive_power: def.emissive_power,
+      roughness: def.roughness,
+      metallic: def.metallic,
+      normal_scale: def.normal_scale,
+      transmission: def.transmission,
+      clearcoat: def.clearcoat,
+      clearcoat_roughness: def.clearcoat_roughness,
+      double_sided: def.double_sided,
+      alpha_cutoff: def.alpha_cutoff,
+      alpha: def.alpha,
+    }
+  }
+}
+
+impl From<StandaloneMaterial> for MaterialDef {
+  fn from(material: StandaloneMaterial) -> Self {
+    material.with_id(String::new())
+  }
+}
+
+impl StandaloneMaterial {
+  /// Convert into a [`MaterialDef`] with an explicit resource id.
+  pub fn with_id(self, id: impl Into<String>) -> MaterialDef {
+    MaterialDef {
+      id: id.into(),
+      shader: self.shader,
+      albedo: self.albedo,
+      albedo_map: self.albedo_map,
+      normal_map: self.normal_map,
+      metallic_roughness_map: self.metallic_roughness_map,
+      ao_map: self.ao_map,
+      emissive_map: self.emissive_map,
+      emissive: self.emissive,
+      emissive_power: self.emissive_power,
+      roughness: self.roughness,
+      metallic: self.metallic,
+      normal_scale: self.normal_scale,
+      transmission: self.transmission,
+      clearcoat: self.clearcoat,
+      clearcoat_roughness: self.clearcoat_roughness,
+      double_sided: self.double_sided,
+      alpha_cutoff: self.alpha_cutoff,
+      alpha: self.alpha,
+    }
+  }
+}
+
+/// Parse a standalone material from a RON string.
+pub fn parse_material_str(source: &str) -> Result<StandaloneMaterial> {
+  ron_options()
+    .from_str(source)
+    .map_err(|error| anyhow!("invalid material: {error}"))
+}
+
+/// Parse a standalone material file.  The resource id comes from the file
+/// name (`bricks.mat.ron` means id `bricks`) unless the file sets one
+/// explicitly.
+pub fn parse_material_file(path: impl AsRef<Path>) -> Result<MaterialDef> {
+  let path = path.as_ref();
+  let source = std::fs::read_to_string(path)
+    .with_context(|| format!("failed to read material {}", path.display()))?;
+  parse_material_str(&source)
+    .with_context(|| format!("failed to parse material {}", path.display()))
+    .map(|mut material| {
+      let id = material
+        .id
+        .take()
+        .unwrap_or_else(|| material_id_from_path(path));
+      material.with_id(id)
+    })
+}
+
+/// Serialize a standalone material to a pretty RON string.
+pub fn save_material_str(material: &StandaloneMaterial) -> Result<String> {
+  ron_options()
+    .to_string_pretty(material, ron::ser::PrettyConfig::default())
+    .map_err(|error| anyhow!("failed to serialize material: {error}"))
+}
+
+/// Write a material to disk as a standalone pretty-RON file.  By convention
+/// the path ends in `.mat.ron`; the material's `id` is not written because
+/// the file name carries it (see [`parse_material_file`]).
+pub fn save_material_file(path: impl AsRef<Path>, material: &MaterialDef) -> Result<()> {
+  let path = path.as_ref();
+  let source = save_material_str(&StandaloneMaterial::from(material))?;
+  std::fs::write(path, source)
+    .with_context(|| format!("failed to write material {}", path.display()))
+}
+
+/// Derive a material id from a file name: the stem with the conventional
+/// `.mat` part of the `.mat.ron` double extension removed.
+fn material_id_from_path(path: &Path) -> String {
+  let stem = path
+    .file_stem()
+    .and_then(|stem| stem.to_str())
+    .unwrap_or("material");
+  let stem = stem.strip_suffix(".mat").unwrap_or(stem);
+  if stem.is_empty() {
+    "material".to_string()
+  } else {
+    stem.to_string()
+  }
 }
 
 #[cfg(test)]
@@ -478,5 +662,193 @@ mod tests {
       assert_eq!(lights[0].kind, Some(LightKindDef::Point));
       assert!(lights[0].intensity.unwrap_or(0.0) > 0.0);
     }
+  }
+
+  #[test]
+  fn round_trips_the_shipped_scenes() {
+    let scenes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scenes");
+    for name in ["cornell_box.ron", "cornell_physics.ron"] {
+      let document = parse_file(scenes.join(name)).unwrap();
+      let serialized = save_str(&document).unwrap();
+      let reparsed = parse_str(&serialized).unwrap();
+      assert_eq!(
+        document, reparsed,
+        "{name} did not survive a save/load cycle"
+      );
+    }
+  }
+
+  #[test]
+  fn round_trips_a_full_synthetic_document() {
+    let document = SceneDocument {
+      name: "Full".to_string(),
+      scene: SceneSettings {
+        exposure: Some(1.5),
+        background: Some([0.1, 0.2, 0.3]),
+      },
+      camera: CameraDef {
+        position: Some([1.0, 2.0, 3.0]),
+        target: Some([0.0, 1.0, 0.0]),
+        up: Some([0.0, 1.0, 0.0]),
+        fov: Some(55.0),
+        near: Some(0.05),
+        far: Some(120.0),
+      },
+      environment: EnvironmentDef {
+        skybox: true,
+        lighting: true,
+        ibl: Some(0.75),
+        ambient: Some([0.02, 0.02, 0.03]),
+        gravity: Some([0.0, -13.0, 0.0]),
+        shadows: Some(true),
+        shadow_resolution: Some(4096),
+        shadow_spot_resolution: Some(512),
+        shadow_point_resolution: Some(256),
+        shadow_near: Some(0.1),
+        cascade_fractions: Some(vec![0.1, 0.4, 0.8, 1.0]),
+      },
+      materials: vec![MaterialDef {
+        id: "glass".to_string(),
+        shader: Some("pbr".to_string()),
+        albedo: Some([0.9, 0.8, 0.7, 0.6]),
+        albedo_map: Some("textures/albedo.png".to_string()),
+        normal_map: Some("textures/normal.png".to_string()),
+        metallic_roughness_map: Some("textures/mr.png".to_string()),
+        ao_map: Some("textures/ao.png".to_string()),
+        emissive_map: Some("textures/emissive.png".to_string()),
+        emissive: Some([0.1, 0.2, 0.3]),
+        emissive_power: Some(2.5),
+        roughness: Some(0.25),
+        metallic: Some(0.75),
+        normal_scale: Some(1.5),
+        transmission: Some(0.5),
+        clearcoat: Some(0.4),
+        clearcoat_roughness: Some(0.2),
+        double_sided: Some(true),
+        alpha_cutoff: Some(0.4),
+        alpha: Some(AlphaModeDef::Mask),
+      }],
+      meshes: vec![MeshDef {
+        id: "cube".to_string(),
+        primitive: Some("cube".to_string()),
+      }],
+      nodes: vec![NodeDef {
+        name: "Root".to_string(),
+        visible: false,
+        transform: TransformDef {
+          position: Some([1.0, 2.0, 3.0]),
+          rotation: Some([10.0, 20.0, 30.0]),
+          scale: Some([2.0, 2.0, 2.0]),
+          angular_velocity: Some([0.0, 45.0, 0.0]),
+        },
+        mesh: Some(MeshRefDef {
+          primitive: Some("cube".to_string()),
+          material: Some("glass".to_string()),
+        }),
+        model: Some(ModelDef {
+          path: "models/helmet.glb".to_string(),
+        }),
+        light: Some(LightDef {
+          kind: Some(LightKindDef::Spot),
+          color: Some([1.0, 0.9, 0.8]),
+          intensity: Some(25.0),
+          range: Some(12.0),
+          inner: Some(15.0),
+          outer: Some(35.0),
+          cast_shadows: false,
+          shadow_far: Some(30.0),
+        }),
+        collider: Some(ColliderDef {
+          body: Some(BodyKindDef::Kinematic),
+          shape: Some(ShapeKindDef::Capsule),
+          friction: Some(0.6),
+          restitution: Some(0.3),
+          gravity_scale: Some(0.5),
+          linear_damping: Some(0.1),
+          angular_damping: Some(0.2),
+          ccd: Some(true),
+          size: Some([0.5, 1.0, 0.5]),
+          radius: Some(0.25),
+          height: Some(1.0),
+        }),
+        children: vec![NodeDef {
+          name: "Child".to_string(),
+          visible: true,
+          transform: TransformDef::default(),
+          mesh: None,
+          model: None,
+          light: None,
+          collider: None,
+          children: Vec::new(),
+        }],
+      }],
+    };
+
+    let serialized = save_str(&document).unwrap();
+    let reparsed = parse_str(&serialized).unwrap();
+    assert_eq!(document, reparsed);
+  }
+
+  #[test]
+  fn round_trips_a_standalone_material() {
+    let material = StandaloneMaterial {
+      id: None,
+      shader: Some("pbr".to_string()),
+      albedo: Some([0.8, 0.6, 0.4, 1.0]),
+      roughness: Some(0.3),
+      metallic: Some(0.9),
+      emissive: Some([0.2, 0.1, 0.0]),
+      emissive_power: Some(3.0),
+      alpha: Some(AlphaModeDef::Blend),
+      ..StandaloneMaterial::default()
+    };
+
+    let serialized = save_material_str(&material).unwrap();
+    let reparsed = parse_material_str(&serialized).unwrap();
+    assert_eq!(reparsed.shader, material.shader);
+    assert_eq!(reparsed.albedo, material.albedo);
+    assert_eq!(reparsed.roughness, material.roughness);
+    assert_eq!(reparsed.metallic, material.metallic);
+    assert_eq!(reparsed.emissive_power, material.emissive_power);
+    assert_eq!(reparsed.alpha, material.alpha);
+
+    // The explicit id round-trips and the conversions keep it / drop it.
+    let explicit = StandaloneMaterial {
+      id: Some("steel".to_string()),
+      ..material
+    };
+    let explicit = parse_material_str(&save_material_str(&explicit).unwrap()).unwrap();
+    assert_eq!(explicit.id.as_deref(), Some("steel"));
+    let converted = explicit.with_id("steel");
+    assert_eq!(converted.id, "steel");
+    assert_eq!(StandaloneMaterial::from(&converted).id, None);
+  }
+
+  #[test]
+  fn material_files_take_their_id_from_the_file_name() {
+    let mut path = std::env::temp_dir();
+    let stem = format!("tabula-test-{}", std::process::id());
+    path.push(format!("{stem}.mat.ron"));
+
+    let material = MaterialDef {
+      id: "ignored-on-save".to_string(),
+      albedo: Some([1.0, 0.0, 0.0, 1.0]),
+      alpha: Some(AlphaModeDef::Mask),
+      ..MaterialDef::default()
+    };
+    save_material_file(&path, &material).unwrap();
+
+    let loaded = parse_material_file(&path).unwrap();
+    assert_eq!(loaded.id, stem);
+    assert_eq!(loaded.albedo, material.albedo);
+    assert_eq!(loaded.alpha, material.alpha);
+    std::fs::remove_file(&path).ok();
+  }
+
+  #[test]
+  fn material_ids_fall_back_to_the_stem_without_mat() {
+    assert_eq!(material_id_from_path(Path::new("bricks.mat.ron")), "bricks");
+    assert_eq!(material_id_from_path(Path::new("bricks.ron")), "bricks");
+    assert_eq!(material_id_from_path(Path::new("bricks")), "bricks");
   }
 }

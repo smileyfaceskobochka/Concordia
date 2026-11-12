@@ -1,6 +1,6 @@
 # tabula
 
-`crates/tabula/src/lib.rs` — the Concordia scene format. Scenes are RON (Rust Object Notation) documents deserialized with `serde` into the typed structs in this crate. It is a pure parser with no GPU or scene-graph knowledge; `nucleus` bridges the typed IR to `memoria`/`scaena`/`physica`.
+`crates/tabula/src/lib.rs` — the Concordia scene format. Scenes are RON (Rust Object Notation) documents deserialized with `serde` into the typed structs in this crate, and serialized back out with the same structs. The crate has no GPU or scene-graph knowledge; `nucleus` bridges the typed IR to `memoria`/`scaena`/`physica`, and `vigil` writes documents straight from the inspector.
 
 ## The RON scene format
 
@@ -47,7 +47,7 @@ Syntax facts:
 
 ## Typed IR
 
-Every struct below is `Deserialize + Debug` (and `deny_unknown_fields`). Field defaults mirror the engine's semantics; `Option<T>` fields are only applied when present.
+Every struct below is `Deserialize + Serialize + Debug + PartialEq` (and `deny_unknown_fields`). Field defaults mirror the engine's semantics; `Option<T>` fields are only applied when present.
 
 ```rust
 pub type Vec3 = [f32; 3];
@@ -100,9 +100,37 @@ pub enum ShapeKindDef  { Box, Ball, Sphere, Capsule, Cylinder }  // default Box
 
 pub fn parse_str(source: &str) -> Result<SceneDocument>;
 pub fn parse_file(path: impl AsRef<Path>) -> Result<SceneDocument>;
+pub fn save_str(document: &SceneDocument) -> Result<String>;
+pub fn save_file(document: &SceneDocument, path: impl AsRef<Path>) -> Result<()>;
 ```
 
 `SceneDocument::material(id)` / `mesh(id)` look up resources by id.
+
+## Saving
+
+`save_str` serializes with `ron::ser::to_string_pretty` through the same `ron::Options` used for parsing (the `IMPLICIT_SOME` extension applies in both directions, so `Some` values are written as plain values and `None` stays explicit). A parse → save → parse cycle is value-identical; this is asserted by tests against both shipped scenes and a synthetic document with every field set.
+
+## Standalone material files
+
+`.mat.ron` files are saved independently of a scene. Because `MaterialDef` requires its scene-internal `id`, a separate struct holds the material fields for files:
+
+```rust
+pub struct StandaloneMaterial {  // Deserialize + Serialize + Debug + Default, deny_unknown_fields
+  pub id: Option<String>,        // written only when set; usually the file name carries it
+  // ... the same fields as MaterialDef minus the required id
+}
+
+pub fn parse_material_str(source: &str) -> Result<StandaloneMaterial>;
+pub fn parse_material_file(path: impl AsRef<Path>) -> Result<MaterialDef>; // id from file name unless the file sets one
+pub fn save_material_str(material: &StandaloneMaterial) -> Result<String>;
+pub fn save_material_file(path: impl AsRef<Path>, material: &MaterialDef) -> Result<()>; // drops the id
+
+impl From<&MaterialDef> for StandaloneMaterial;
+impl From<StandaloneMaterial> for MaterialDef;          // id falls back to ""
+impl StandaloneMaterial { pub fn with_id(self, id: impl Into<String>) -> MaterialDef; }
+```
+
+The id is derived from the file name: the stem with a trailing `.mat` removed (`bricks.mat.ron` means id `bricks`; a plain `bricks.ron` also works). By convention the path ends in `.mat.ron`, but it is not enforced. `MaterialDef` itself is unchanged.
 
 ## History
 
@@ -110,12 +138,13 @@ Originally a hand-written `key = value` block parser (`.cscn` v4) with a dynamic
 
 ## Tests
 
-Six unit tests in `crates/tabula/src/lib.rs`: full document parsing (typed values, components, light/collider defs), defaults for omitted fields, unknown-field rejection, broken-RON rejection, missing-nodes rejection — and one that parses **both shipped scenes** (`assets/scenes/cornell_box.ron`, `cornell_physics.ron`), asserting exactly one positive point light each, so the format and the assets cannot drift apart silently.
+Eleven unit tests in `crates/tabula/src/lib.rs`: full document parsing (typed values, components, light/collider defs), defaults for omitted fields, unknown-field rejection, broken-RON rejection, missing-nodes rejection, one that parses **both shipped scenes** (`assets/scenes/cornell_box.ron`, `cornell_physics.ron`), asserting exactly one positive point light each so the format and the assets cannot drift apart silently — plus three serialization round-trips (`round_trips_the_shipped_scenes`, `round_trips_a_full_synthetic_document`, `round_trips_a_standalone_material`) and two standalone-material file tests (id from the file name, stem fallback).
 
 ## Interactions
 
-- `serde`/`ron` — deserialization only; no serialization yet (a `Serialize` derive is an easy add for editor round-trips).
+- `serde`/`ron` — deserialization and serialization; scenes and standalone materials are written back with `ron::ser::to_string_pretty`.
 - `nucleus` — `setup_scene_from_file` maps the typed document into materials (`memoria`), nodes (`scaena`) and colliders (`physica`), and stores the `environment` shadow fields in its `ShadowConfig`.
+- `vigil` — serializes the runtime scene graph into a `SceneDocument` and saves it with `save_file`; single materials go out through `save_material_file`.
 
 ## Constraints
 

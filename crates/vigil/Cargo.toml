@@ -13,4 +13,6 @@ egui-winit.workspace = true
 machina.workspace = true
 memoria.workspace = true
 petra.workspace = true
+ron.workspace = true
 scaena.workspace = true
+tabula.workspace = true

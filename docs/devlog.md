@@ -1,5 +1,26 @@
 # 🔥 Concordia Dev-Log (Kinda Sorta)
 
+## 📅 Dev‑Log Entry: 12.11.26 (Night) - Scenes Save Themselves
+
+The scene format gained the write half: scenes and materials round-trip through RON, and the vigil inspector grows Save buttons.
+
+### What Achieved
+
+#### 1. `Serialize` Everywhere
+* Every `tabula` scene type now derives `Serialize` (plus `PartialEq` for round-trip assertions) alongside its `Deserialize`: `tabula::save_str`/`save_file` emit pretty RON through the same `IMPLICIT_SOME` options, so saved files read like hand-written ones.
+* Round-trip tests: both shipped scenes parse → serialize → parse → full `PartialEq`, plus a synthetic document with every field filled and a standalone material.
+
+#### 2. Standalone Material Files (`.mat.ron`)
+* `MaterialDef`'s required `id` does not fit a standalone file, so a sibling `StandaloneMaterial` (same fields, optional id) carries `.mat.ron` files with conversions both ways; `parse_material_file` takes the id from the file name (`bricks.mat.ron` → `bricks`).
+
+#### 3. The Inspector Saves
+* vigil's inspector gains **Save scene** (writes `assets/scenes/<name>.scn.ron`) below the outliner and **Save material** (writes `assets/materials/<id>.mat.ron`) in the material editor, with inline green/red status feedback.
+* Honest limits documented: transforms convert radians → degrees and lights reconstruct fully, but glTF imports, texture paths and mesh names are not recoverable from the scene graph — saved meshes reference the `cube` primitive and materials carry factors only. That is the trade-off of not duplicating a resource registry into the ECS; a future resource table (Phase 1) will close it.
+
+---
+
+
+
 ## 📅 Dev‑Log Entry: 12.11.26 (Late Night) - Shadows Without Comparison Samplers
 
 The engine now casts shadows from all three light kinds — cascaded maps for the directional sun, six-face atlases for point lights and 2D-array layers for spots — entirely with manual depth reconstruction and PCF. No comparison samplers, no hardware cube sampling, and every shadow parameter authored by the scene.
