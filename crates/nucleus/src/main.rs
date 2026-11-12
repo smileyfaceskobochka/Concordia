@@ -153,6 +153,11 @@ struct Engine {
   /// True when the atlases sit in `DEPTH_ATTACHMENT` layout; the frame loop
   /// toggles them to/from `DEPTH_READ_ONLY` with explicit barriers.
   shadow_in_attachment_layout: bool,
+  /// True when an offscreen colour target's image sits in
+  /// `SHADER_READ_ONLY` (sampled by the composite pass) instead of
+  /// `COLOR_ATTACHMENT`.  Reset whenever the target is recreated.
+  scene_color_shader_layout: bool,
+  ui_color_shader_layout: bool,
   global_sets: Vec<DescriptorSet>,
   /// One uniform buffer per frame in flight: frame N's command buffer reads
   /// slot N while frame N+1 is still being recorded, so the CPU never
@@ -171,6 +176,8 @@ struct Engine {
   input: petra::Input,
   last_frame: Instant,
   frame_index: usize,
+  /// Excludes the one-time warm-up frame from the displayed frame time.
+  first_frame_done: bool,
   needs_resize: bool,
   minimized: bool,
   /// Tone-mapping exposure applied to the HDR render before ACES.
@@ -312,6 +319,7 @@ impl Engine {
       input: petra::Input::default(),
       last_frame: Instant::now(),
       frame_index: 0,
+      first_frame_done: false,
       needs_resize: false,
       minimized: false,
       exposure: 1.0,
@@ -329,6 +337,8 @@ impl Engine {
       shadow_targets: None,
       shadow_sampler: None,
       shadow_in_attachment_layout: true,
+      scene_color_shader_layout: false,
+      ui_color_shader_layout: false,
       physics: None,
       physics_bodies: Vec::new(),
       camera_fov: 45.0,
@@ -696,11 +706,10 @@ impl Engine {
     self.pipelines = Some(
       ShaderRegistry::new(
         &context,
-        scene_target.render_pass(),
-        self.shadow_targets.as_ref().unwrap().dir.render_pass(),
         self.global_layout.as_ref().unwrap(),
         self.material_layout.as_ref().unwrap(),
         &composite_layout,
+        context.swapchain_format(),
       )
       .expect("failed to create pipelines"),
     );
@@ -1530,8 +1539,17 @@ impl Engine {
     }
 
     let now = Instant::now();
-    let frame_time = (now - self.last_frame).as_secs_f32();
+    let raw_frame_time = (now - self.last_frame).as_secs_f32();
     self.last_frame = now;
+
+    // The first frame carries one-time GPU pipeline compilation; feeding it
+    // into the stats would report the entire warm-up as a single frame time.
+    let frame_time = if self.first_frame_done {
+      raw_frame_time
+    } else {
+      self.first_frame_done = true;
+      1.0 / 60.0
+    };
 
     let Some(context) = self.context.as_ref() else {
       return Ok(());
@@ -1691,39 +1709,20 @@ impl Engine {
     //    slot, then flip back to read-only for the scene pass's sampling.
     if let Some(targets) = self.shadow_targets.as_ref() {
       if !self.shadow_in_attachment_layout {
-        command_buffer.image_barrier(
-          targets.dir.image(),
-          vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
-          vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-          targets.dir.layer_count(),
-          vk::PipelineStageFlags::FRAGMENT_SHADER,
-          vk::AccessFlags::SHADER_READ,
-          vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
-          vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-        );
-        command_buffer.image_barrier(
-          targets.point.image(),
-          vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
-          vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-          targets.point.layer_count(),
-          vk::PipelineStageFlags::FRAGMENT_SHADER,
-          vk::AccessFlags::SHADER_READ,
-          vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
-          vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-        );
-        command_buffer.image_barrier(
-          targets.spot.image(),
-          vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
-          vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-          targets.spot.layer_count(),
-          vk::PipelineStageFlags::FRAGMENT_SHADER,
-          vk::AccessFlags::SHADER_READ,
-          vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
-          vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-        );
+        for targets in [&targets.dir, &targets.point, &targets.spot] {
+          command_buffer.image_barrier2_layers(
+            targets.image(),
+            vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
+            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+            targets.layer_count(),
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_READ,
+            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+              | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            vk::ImageAspectFlags::DEPTH,
+          );
+        }
         self.shadow_in_attachment_layout = true;
       }
 
@@ -1732,50 +1731,136 @@ impl Engine {
       }
 
       for targets in [&targets.dir, &targets.point, &targets.spot] {
-        command_buffer.image_barrier(
+        command_buffer.image_barrier2_layers(
           targets.image(),
           vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
           vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
           targets.layer_count(),
-          vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-          vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
-          vk::PipelineStageFlags::FRAGMENT_SHADER,
-          vk::AccessFlags::SHADER_READ,
+          vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+          vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+          vk::PipelineStageFlags2::FRAGMENT_SHADER,
+          vk::AccessFlags2::SHADER_READ,
+          vk::ImageAspectFlags::DEPTH,
         );
       }
       self.shadow_in_attachment_layout = false;
     }
 
     // 2. UI into its own sRGB target.
-    self.overlay.as_mut().unwrap().record_ui(command_buffer)?;
+    let ui_color_image = self
+      .overlay
+      .as_ref()
+      .expect("overlay")
+      .ui_view()
+      .image();
+    let ui_color_shader_layout = self.ui_color_shader_layout;
+    self.transition_color_to_attachment(
+      command_buffer,
+      ui_color_image,
+      ui_color_shader_layout,
+    );
+    self
+      .overlay
+      .as_mut()
+      .expect("overlay")
+      .record_ui(command_buffer)?;
+    command_buffer.image_barrier2(
+      ui_color_image,
+      vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+      vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+      vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+      vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+      vk::PipelineStageFlags2::FRAGMENT_SHADER,
+      vk::AccessFlags2::SHADER_READ,
+      vk::ImageAspectFlags::COLOR,
+    );
+    self.ui_color_shader_layout = true;
 
     // 3. Scene into linear HDR.
     let target = self.scene_target.as_ref().expect("missing scene target");
     let scene_extent = target.extent();
-    command_buffer.begin_render_pass(
-      target.render_pass(),
-      target.framebuffer(),
-      scene_extent,
+    let scene_color_image = target.color_view().image();
+    let scene_depth_image = target.depth_view().expect("scene depth").image();
+    self.transition_color_to_attachment(
+      command_buffer,
+      scene_color_image,
+      self.scene_color_shader_layout,
+    );
+    command_buffer.image_barrier2(
+      scene_depth_image,
+      vk::ImageLayout::UNDEFINED,
+      vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+      vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
+      vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+      vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+      vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+      vk::ImageAspectFlags::DEPTH,
+    );
+    command_buffer.begin_rendering(
+      Some(target.color_view().raw()),
       [self.background.x, self.background.y, self.background.z, 1.0],
+      Some(target.depth_view().expect("scene depth").raw()),
       1.0,
+      scene_extent,
     );
     command_buffer.set_viewport(scene_extent);
     command_buffer.set_scissor(scene_extent);
     self.record_scene(command_buffer, &self.global_sets[frame])?;
-    command_buffer.end_render_pass();
+    command_buffer.end_rendering();
+    // The composite pass samples the scene colour.
+    command_buffer.image_barrier2(
+      scene_color_image,
+      vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+      vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+      vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+      vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+      vk::PipelineStageFlags2::FRAGMENT_SHADER,
+      vk::AccessFlags2::SHADER_READ,
+      vk::ImageAspectFlags::COLOR,
+    );
+    self.scene_color_shader_layout = true;
 
-    // 3. Composite scene + UI, tone map, encode for the swapchain.
-    let framebuffer = context
-      .framebuffer(image_index)
-      .expect("missing framebuffer");
+    // 4. Composite scene + UI, tone map, encode for the swapchain.
+    let swapchain_image = context.swapchain_image(image_index)?;
+    let swapchain_view = context
+      .swapchain_view(image_index)
+      .expect("missing swapchain view");
+    // Acquired swapchain images arrive in UNDEFINED (contents irrelevant);
+    // declare that layout and transition into attachment, then present.
+    command_buffer.image_barrier2(
+      swapchain_image,
+      vk::ImageLayout::UNDEFINED,
+      vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+      vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+      vk::AccessFlags2::empty(),
+      vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+      vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+      vk::ImageAspectFlags::COLOR,
+    );
+    command_buffer.image_barrier2(
+      context.depth_image()?,
+      vk::ImageLayout::UNDEFINED,
+      vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+      vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
+      vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+      vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+      vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+      vk::ImageAspectFlags::DEPTH,
+    );
     let extent = context.swapchain_extent();
-    command_buffer.begin_render_pass(
-      context.render_pass(),
-      framebuffer,
-      extent,
+    command_buffer.begin_rendering(
+      Some(swapchain_view),
       [0.0, 0.0, 0.0, 1.0],
+      Some(context.depth_view().expect("swapchain depth")),
       1.0,
+      extent,
     );
     command_buffer.set_viewport(extent);
     command_buffer.set_scissor(extent);
@@ -1788,7 +1873,19 @@ impl Engine {
     command_buffer.bind_descriptor_sets(composite, 0, &[global_set, composite_set]);
     command_buffer.draw(3);
 
-    command_buffer.end_render_pass();
+    command_buffer.end_rendering();
+    // Hand the swapchain image back to the compositor.
+    command_buffer.image_barrier2(
+      swapchain_image,
+      vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+      vk::ImageLayout::PRESENT_SRC_KHR,
+      vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+      vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+      vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+      vk::AccessFlags2::empty(),
+      vk::ImageAspectFlags::COLOR,
+    );
+
     command_buffer.end()?;
 
     context.submit(
@@ -1948,6 +2045,39 @@ impl Engine {
     }
   }
 
+  /// Transition an offscreen colour target's image from its tracked layout
+  /// (`SHADER_READ_ONLY` after the previous frame's composite, `UNDEFINED`
+  /// right after creation) into `COLOR_ATTACHMENT_OPTIMAL`.
+  fn transition_color_to_attachment(
+    &self,
+    command_buffer: &CommandBuffer,
+    image: vk::Image,
+    in_shader_layout: bool,
+  ) {
+    command_buffer.image_barrier2(
+      image,
+      if in_shader_layout {
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+      } else {
+        vk::ImageLayout::UNDEFINED
+      },
+      vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+      if in_shader_layout {
+        vk::PipelineStageFlags2::FRAGMENT_SHADER
+      } else {
+        vk::PipelineStageFlags2::TOP_OF_PIPE
+      },
+      if in_shader_layout {
+        vk::AccessFlags2::SHADER_READ
+      } else {
+        vk::AccessFlags2::empty()
+      },
+      vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+      vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+      vk::ImageAspectFlags::COLOR,
+    );
+  }
+
   /// Opaque, non-skybox renderables for the shadow passes: mesh plus the
   /// model matrix it will be drawn with this frame.
   fn shadow_renderables(&self) -> Vec<(Rc<MeshAsset>, Mat4)> {
@@ -2064,11 +2194,11 @@ impl Engine {
     light_vp: Mat4,
     renderables: &[(Rc<MeshAsset>, Mat4)],
   ) -> Result<()> {
-    let Some(framebuffer) = target.framebuffer(layer) else {
+    let Some(layer_view) = target.layer_view(layer) else {
       return Ok(());
     };
     let extent = target.extent();
-    command_buffer.begin_render_pass_depth(target.render_pass(), framebuffer, extent, 1.0);
+    command_buffer.begin_rendering(None, [0.0; 4], Some(layer_view), 1.0, extent);
     command_buffer.set_viewport(extent);
     command_buffer.set_scissor(extent);
     command_buffer.bind_pipeline(pipeline);
@@ -2093,7 +2223,7 @@ impl Engine {
       }
     }
 
-    command_buffer.end_render_pass();
+    command_buffer.end_rendering();
     Ok(())
   }
 

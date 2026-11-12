@@ -235,6 +235,7 @@ impl Gpu {
     Ok(ImageView {
       gpu: self.arc(),
       raw,
+      image: desc.image,
     })
   }
 
@@ -1040,11 +1041,17 @@ impl ImageViewDesc {
 pub struct ImageView {
   gpu: Arc<Gpu>,
   raw: vk::ImageView,
+  image: vk::Image,
 }
 
 impl ImageView {
   pub fn raw(&self) -> vk::ImageView {
     self.raw
+  }
+
+  /// The image this view was created from, for layout barriers.
+  pub fn image(&self) -> vk::Image {
+    self.image
   }
 }
 

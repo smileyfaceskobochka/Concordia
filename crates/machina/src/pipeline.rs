@@ -19,6 +19,11 @@ pub struct PipelineConfig<'a> {
   pub vertex_layout: &'a VertexLayout,
   pub descriptor_set_layouts: &'a [&'a DescriptorSetLayout],
   pub push_constant_size: u32,
+  /// Colour attachment formats the pipeline will render into (dynamic
+  /// rendering).  An empty slice means a depth-only pipeline.
+  pub color_formats: &'a [vk::Format],
+  /// Depth attachment format, when the pipeline renders depth.
+  pub depth_format: Option<vk::Format>,
   pub depth_test: bool,
   pub depth_write: bool,
   pub depth_compare: vk::CompareOp,
@@ -35,11 +40,7 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-  pub fn new(
-    gpu: Arc<Gpu>,
-    render_pass: vk::RenderPass,
-    config: &PipelineConfig<'_>,
-  ) -> Result<Self> {
+  pub fn new(gpu: Arc<Gpu>, config: &PipelineConfig<'_>) -> Result<Self> {
     let vert = create_shader_module(&gpu, config.vertex_spirv, "vertex")?;
     let frag = create_shader_module(&gpu, config.fragment_spirv, "fragment")?;
 
@@ -134,6 +135,14 @@ impl Pipeline {
     let layout = unsafe { gpu.device().create_pipeline_layout(&layout_info, None) }
       .context("failed to create pipeline layout")?;
 
+    // Dynamic rendering: pipelines declare their attachment formats instead
+    // of binding to a render pass.
+    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+      .color_attachment_formats(config.color_formats);
+    if let Some(depth_format) = config.depth_format {
+      rendering_info = rendering_info.depth_attachment_format(depth_format);
+    }
+
     let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
       .stages(&stages)
       .vertex_input_state(&vertex_input)
@@ -145,8 +154,7 @@ impl Pipeline {
       .color_blend_state(&color_blend)
       .dynamic_state(&dynamic_state)
       .layout(layout)
-      .render_pass(render_pass)
-      .subpass(0);
+      .push_next(&mut rendering_info);
 
     let pipelines = unsafe {
       gpu.device().create_graphics_pipelines(

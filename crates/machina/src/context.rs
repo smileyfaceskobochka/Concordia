@@ -18,6 +18,10 @@ use crate::{
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 
+/// The engine targets Vulkan 1.3: dynamic rendering (no render passes) and
+/// synchronization2 barriers are core features at this version.
+const REQUIRED_API_VERSION: u32 = vk::make_api_version(0, 1, 3, 0);
+
 /// HDR10 uses the SMPTE ST 2084 (PQ) transfer function with Rec. 2020
 /// primaries.  The swapchain is a 10-bit UNORM format, so the shaders encode
 /// PQ themselves.
@@ -33,7 +37,9 @@ pub enum PresentStatus {
   OutOfDate,
 }
 
-/// Owns the Vulkan instance, surface, device, swapchain and render pass.
+/// Owns the Vulkan instance, surface, device, swapchain and per-image views.
+/// Rendering is dynamic (`vkCmdBeginRendering`); there are no render passes
+/// or framebuffers anywhere.
 pub struct Context {
   _entry: Entry,
   instance: Instance,
@@ -50,10 +56,9 @@ pub struct Context {
   hdr_metadata: Option<hdr_metadata::Device>,
   swapchain_extent: vk::Extent2D,
   swapchain_views: Vec<ImageView>,
-  render_pass: vk::RenderPass,
+  swapchain_images: Vec<vk::Image>,
   depth: Option<Image>,
   depth_view: Option<ImageView>,
-  framebuffers: Vec<vk::Framebuffer>,
   command_pool: Option<CommandPool>,
   command_buffers: Vec<CommandBuffer>,
   sync: Option<SyncObjects>,
@@ -108,7 +113,7 @@ impl Context {
       .application_version(vk::make_api_version(0, 0, 1, 0))
       .engine_name(c"Concordia")
       .engine_version(vk::make_api_version(0, 0, 1, 0))
-      .api_version(vk::make_api_version(0, 1, 1, 0));
+      .api_version(REQUIRED_API_VERSION);
 
     let instance_info = vk::InstanceCreateInfo::default()
       .application_info(&app_info)
@@ -162,10 +167,16 @@ impl Context {
     }
     let mut draw_param_features =
       vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(true);
+    // Vulkan 1.3 core features: rendering without render passes and the
+    // synchronization2 barrier API.
+    let mut vulkan13_features = vk::PhysicalDeviceVulkan13Features::default()
+      .dynamic_rendering(true)
+      .synchronization2(true);
     let device_info = vk::DeviceCreateInfo::default()
       .queue_create_infos(&queue_infos)
       .enabled_extension_names(&device_extensions)
-      .push_next(&mut draw_param_features);
+      .push_next(&mut draw_param_features)
+      .push_next(&mut vulkan13_features);
 
     let device = unsafe { instance.create_device(physical_device, &device_info, None) }
       .context("failed to create Vulkan device")?;
@@ -210,10 +221,9 @@ impl Context {
         height: height.max(1),
       },
       swapchain_views: Vec::new(),
-      render_pass: vk::RenderPass::null(),
+      swapchain_images: Vec::new(),
       depth: None,
       depth_view: None,
-      framebuffers: Vec::new(),
       command_pool: None,
       command_buffers: Vec::new(),
       sync: None,
@@ -221,8 +231,7 @@ impl Context {
     };
 
     context.create_swapchain(width.max(1), height.max(1), vk::SwapchainKHR::null())?;
-    context.create_render_pass()?;
-    context.create_depth_and_framebuffers()?;
+    context.create_depth()?;
     context.create_commands_and_sync()?;
     Ok(context)
   }
@@ -350,6 +359,7 @@ impl Context {
       .context("failed to get swapchain images")?;
 
     self.swapchain_views.clear();
+    self.swapchain_images.clear();
     for image in images {
       let view = gpu.create_image_view(&ImageViewDesc {
         image,
@@ -362,6 +372,7 @@ impl Context {
         layer_count: 1,
       })?;
       self.swapchain_views.push(view);
+      self.swapchain_images.push(image);
     }
 
     Ok(())
@@ -391,70 +402,11 @@ impl Context {
     unsafe { loader.set_hdr_metadata(&[swapchain], std::slice::from_ref(&metadata)) };
   }
 
-  fn create_render_pass(&mut self) -> Result<()> {
-    let color = vk::AttachmentDescription::default()
-      .format(self.swapchain_format)
-      .samples(vk::SampleCountFlags::TYPE_1)
-      .load_op(vk::AttachmentLoadOp::CLEAR)
-      .store_op(vk::AttachmentStoreOp::STORE)
-      .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-      .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-      .initial_layout(vk::ImageLayout::UNDEFINED)
-      .final_layout(vk::ImageLayout::PRESENT_SRC_KHR);
-
-    let depth = vk::AttachmentDescription::default()
-      .format(vk::Format::D32_SFLOAT)
-      .samples(vk::SampleCountFlags::TYPE_1)
-      .load_op(vk::AttachmentLoadOp::CLEAR)
-      .store_op(vk::AttachmentStoreOp::STORE)
-      .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-      .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-      .initial_layout(vk::ImageLayout::UNDEFINED)
-      .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-
-    let color_ref = vk::AttachmentReference::default()
-      .attachment(0)
-      .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-    let depth_ref = vk::AttachmentReference::default()
-      .attachment(1)
-      .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-
-    let subpass = vk::SubpassDescription::default()
-      .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-      .color_attachments(std::slice::from_ref(&color_ref))
-      .depth_stencil_attachment(&depth_ref);
-
-    let dependency = vk::SubpassDependency::default()
-      .src_subpass(vk::SUBPASS_EXTERNAL)
-      .dst_subpass(0)
-      .src_stage_mask(
-        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-          | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
-      )
-      .dst_stage_mask(
-        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-          | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
-      )
-      .src_access_mask(vk::AccessFlags::empty())
-      .dst_access_mask(
-        vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-      );
-
-    let attachments = [color, depth];
-    let info = vk::RenderPassCreateInfo::default()
-      .attachments(&attachments)
-      .subpasses(std::slice::from_ref(&subpass))
-      .dependencies(std::slice::from_ref(&dependency));
-
+  /// Create the swapchain's depth buffer.  With dynamic rendering there are
+  /// no render passes or framebuffers; the swapchain image views bind
+  /// directly to `vkCmdBeginRendering`.
+  fn create_depth(&mut self) -> Result<()> {
     let gpu = self.gpu_arc();
-    self.render_pass = unsafe { gpu.device().create_render_pass(&info, None) }
-      .context("failed to create render pass")?;
-    Ok(())
-  }
-
-  fn create_depth_and_framebuffers(&mut self) -> Result<()> {
-    let gpu = self.gpu_arc();
-
     let depth = gpu.create_image(&ImageDesc::new(
       self.swapchain_extent.width,
       self.swapchain_extent.height,
@@ -464,21 +416,6 @@ impl Context {
     let depth_view = gpu.create_image_view(&ImageViewDesc::depth(&depth))?;
     self.depth = Some(depth);
     self.depth_view = Some(depth_view);
-
-    self.framebuffers.clear();
-    for view in &self.swapchain_views {
-      let attachments = [view.raw(), self.depth_view.as_ref().unwrap().raw()];
-      let info = vk::FramebufferCreateInfo::default()
-        .render_pass(self.render_pass)
-        .attachments(&attachments)
-        .width(self.swapchain_extent.width)
-        .height(self.swapchain_extent.height)
-        .layers(1);
-      let framebuffer = unsafe { gpu.device().create_framebuffer(&info, None) }
-        .context("failed to create framebuffer")?;
-      self.framebuffers.push(framebuffer);
-    }
-
     Ok(())
   }
 
@@ -497,13 +434,12 @@ impl Context {
   pub fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<()> {
     self.wait_idle()?;
     let old = self.swapchain;
-    self.framebuffers.clear();
     self.depth_view = None;
     self.depth = None;
     self.swapchain_views.clear();
     self.swapchain = vk::SwapchainKHR::null();
     self.create_swapchain(width.max(1), height.max(1), old)?;
-    self.create_depth_and_framebuffers()?;
+    self.create_depth()?;
     Ok(())
   }
 
@@ -552,10 +488,6 @@ impl Context {
     self.swapchain
   }
 
-  pub fn render_pass(&self) -> vk::RenderPass {
-    self.render_pass
-  }
-
   pub fn swapchain_format(&self) -> vk::Format {
     self.swapchain_format
   }
@@ -585,8 +517,35 @@ impl Context {
     &self.gpu_name
   }
 
-  pub fn framebuffer(&self, index: u32) -> Option<vk::Framebuffer> {
-    self.framebuffers.get(index as usize).copied()
+  /// The view of one acquired swapchain image, for `vkCmdBeginRendering`.
+  pub fn swapchain_view(&self, index: u32) -> Option<vk::ImageView> {
+    self
+      .swapchain_views
+      .get(index as usize)
+      .map(|view| view.raw())
+  }
+
+  /// The raw image handle of one acquired swapchain image, for barriers.
+  pub fn swapchain_image(&self, index: u32) -> Result<vk::Image> {
+    self
+      .swapchain_images
+      .get(index as usize)
+      .copied()
+      .ok_or_else(|| anyhow!("swapchain image {index} out of range"))
+  }
+
+  /// The swapchain depth attachment's image view.
+  pub fn depth_view(&self) -> Option<vk::ImageView> {
+    self.depth_view.as_ref().map(|view| view.raw())
+  }
+
+  /// The swapchain depth attachment's image, for layout barriers.
+  pub fn depth_image(&self) -> Result<vk::Image> {
+    self
+      .depth
+      .as_ref()
+      .map(|image| image.raw())
+      .ok_or_else(|| anyhow!("swapchain depth image missing"))
   }
 
   pub fn command_buffer(&self, frame: usize) -> Option<&CommandBuffer> {
@@ -633,9 +592,6 @@ impl Context {
     let Some(command_buffer) = self.command_buffer(0) else {
       return Ok(());
     };
-    let Some(framebuffer) = self.framebuffer(0) else {
-      return Ok(());
-    };
     let Some(image_available) = self.image_available(0) else {
       return Ok(());
     };
@@ -658,14 +614,34 @@ impl Context {
 
     command_buffer.reset()?;
     command_buffer.begin(true)?;
-    command_buffer.begin_render_pass(
-      self.render_pass(),
-      framebuffer,
-      self.swapchain_extent(),
-      color,
-      1.0,
+    // Dynamic rendering: transition the swapchain image into attachment
+    // layout, clear it, transition back for present.
+    let Some(color_view) = self.swapchain_view(image_index) else {
+      return Ok(());
+    };
+    let image = self.swapchain_image(image_index)?;
+    command_buffer.image_barrier2(
+      image,
+      vk::ImageLayout::UNDEFINED,
+      vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+      vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+      vk::AccessFlags2::empty(),
+      vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+      vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+      vk::ImageAspectFlags::COLOR,
     );
-    command_buffer.end_render_pass();
+    command_buffer.begin_rendering(Some(color_view), color, None, 0.0, self.swapchain_extent());
+    command_buffer.end_rendering();
+    command_buffer.image_barrier2(
+      image,
+      vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+      vk::ImageLayout::PRESENT_SRC_KHR,
+      vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+      vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+      vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+      vk::AccessFlags2::empty(),
+      vk::ImageAspectFlags::COLOR,
+    );
     command_buffer.end()?;
 
     self.submit(image_available, command_buffer, render_finished, fence)?;
@@ -735,11 +711,6 @@ impl Context {
       Err(err) => Err(anyhow!("vkQueuePresentKHR failed: {err:?}")),
     }
   }
-
-  /// Build a pipeline against this context's render pass.
-  pub fn create_pipeline(&self, config: &crate::PipelineConfig<'_>) -> Result<crate::Pipeline> {
-    crate::Pipeline::new(self.gpu_arc(), self.render_pass, config)
-  }
 }
 
 impl Drop for Context {
@@ -748,19 +719,10 @@ impl Drop for Context {
       let _ = gpu.wait_idle();
     }
 
-    let gpu = self.gpu_arc();
-    for framebuffer in self.framebuffers.drain(..) {
-      unsafe { gpu.device().destroy_framebuffer(framebuffer, None) };
-    }
-
-    if self.render_pass != vk::RenderPass::null() {
-      unsafe { gpu.device().destroy_render_pass(self.render_pass, None) };
-      self.render_pass = vk::RenderPass::null();
-    }
-
     self.depth_view = None;
     self.depth = None;
     self.swapchain_views.clear();
+    self.swapchain_images.clear();
 
     if self.swapchain != vk::SwapchainKHR::null() {
       unsafe { self.swapchain_fn.destroy_swapchain(self.swapchain, None) };
@@ -805,6 +767,11 @@ fn select_physical_device(
 
   for physical_device in devices {
     let props = unsafe { instance.get_physical_device_properties(physical_device) };
+
+    // Vulkan 1.3 is required: dynamic rendering and synchronization2 are core.
+    if props.api_version < REQUIRED_API_VERSION {
+      continue;
+    }
 
     let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) }
       .unwrap_or_default();

@@ -12,13 +12,13 @@
 | `command.rs` | 381 | `CommandPool`, `CommandBuffer`, `Semaphore`, `Fence`, `SyncObjects`. |
 | `descriptor.rs` | 164 | `DescriptorBinding`, `DescriptorSetLayout`, `DescriptorPool`, `DescriptorSet`. |
 | `pipeline.rs` | 206 | `PipelineConfig`, `VertexLayout`, `Pipeline`, shader module creation. |
-| `target.rs` | 275 | Offscreen `RenderTarget` (colour + optional depth + render pass + framebuffer). |
+| `target.rs` | ~250 | Offscreen `RenderTarget` (colour + optional depth images/views) and layered `ShadowTarget`. |
 
 ## Key public types
 
 ### `Context` (`context.rs`)
 
-Owns the Vulkan instance, surface, device, swapchain and the swapchain render pass.
+Owns the Vulkan instance, surface, device and swapchain. The device is created at **Vulkan 1.3** with the core `dynamic_rendering` and `synchronization2` features enabled; there are no render passes or framebuffers anywhere — every pass records `vkCmdBeginRendering` against attachment image views with explicit `synchronization2` barriers.
 
 ```rust
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
@@ -27,7 +27,7 @@ pub const HDR_PEAK_NITS: f32 = 1000.0;
 
 pub struct Context { /* entry, instance, debug messenger, surface,
     gpu: Option<Arc<Gpu>>, swapchain + format + color space, hdr: bool,
-    hdr_metadata, extent, views, render_pass, depth, framebuffers,
+    hdr_metadata, extent, views + images, depth image/view,
     command pool/buffers, sync objects, gpu_name */ }
 
 impl Context {
@@ -38,11 +38,12 @@ impl Context {
   pub fn submit(&self, wait: &Semaphore, command_buffer: &CommandBuffer,
                 signal: &Semaphore, fence: &Fence) -> Result<()>;
   pub fn present(&self, wait: &Semaphore, image_index: u32) -> Result<PresentStatus>;
+  pub fn present_clear(&self, color: [f32; 4]) -> Result<()>;
   pub fn wait_idle(&self) -> Result<()>;
-  pub fn create_pipeline(&self, config: &PipelineConfig) -> Result<Pipeline>;
-  // accessors: gpu_arc(), gpu(), device_clone(), swapchain(), render_pass(),
+  // accessors: gpu_arc(), gpu(), device_clone(), swapchain(),
   // swapchain_format(), hdr(), swapchain_color_space(), swapchain_extent(),
-  // image_count(), frame_count(), gpu_name(), framebuffer(index),
+  // swapchain_view(index), swapchain_image(index), depth_view(),
+  // image_count(), frame_count(), gpu_name(),
   // command_buffer(frame), image_available(frame), render_finished(frame),
   // in_flight_fence(frame)
 }
@@ -50,13 +51,13 @@ impl Context {
 
 Notable behaviour:
 
-- **Physical device scoring** (`select_physical_device`, `context.rs:739-814`): every usable device is scored as `type_rank * 1_000_000 + device_local_MB`, where discrete > integrated > virtual > CPU. Enumeration order is arbitrary, and the first-enumerated iGPU previously won over the dGPU.
+- **Vulkan 1.3 requirement** (`select_physical_device`): devices with `api_version < 1.3` are skipped. **Device scoring**: every usable device is scored as `type_rank * 1_000_000 + device_local_MB`, where discrete > integrated > virtual > CPU. Enumeration order is arbitrary, and the first-enumerated iGPU previously won over the dGPU.
 - **Instance extensions**: surface extensions (via `ash-window`), `VK_EXT_debug_utils` when available, and `VK_EXT_swapchain_colorspace` when available — without it the surface never advertises HDR10 colour spaces.
-- **Device extensions**: `VK_KHR_swapchain`, plus `VK_EXT_hdr_metadata` when supported. `VK_EXT_shader_draw_parameters` is enabled.
-- **Format selection** (`create_swapchain`, `context.rs:234-368`): with `CONCORDIA_HDR` set, prefers `A2B10G10R10_UNORM_PACK32` + `HDR10_ST2084_EXT`, then `A2R10G10B10`, then falls back to sRGB; without it, `B8G8R8A8_SRGB`/`R8G8B8A8_SRGB`/first-available. FIFO present mode, `min_image_count + 1`.
-- **HDR metadata**: after every (re)creation of an HDR swapchain, Rec. 2020 primaries, D65 white point, max luminance 1000 cd/m², MinLum 0.005, MaxCLL 1000, MaxFALL 400 are sent via `vkSetHdrMetadataEXT` (`apply_hdr_metadata`, `context.rs:370-392`).
-- The swapchain render pass has one colour + one `D32_SFLOAT` depth attachment; the colour attachment ends in `PRESENT_SRC_KHR`.
-- `Drop` waits idle and destroys framebuffers → render pass → swapchain → commands/sync → surface → debug messenger → device/instance, in that order.
+- **Device features/extensions**: `VK_KHR_swapchain`, plus `VK_EXT_hdr_metadata` when supported. `VK_EXT_shader_draw_parameters` is enabled, and the `PhysicalDeviceVulkan13Features` enable `dynamic_rendering` (no render passes) and `synchronization2` (barrier2 API).
+- **Format selection** (`create_swapchain`): with `CONCORDIA_HDR` set, prefers `A2B10G10R10_UNORM_PACK32` + `HDR10_ST2084_EXT`, then `A2R10G10B10`, then falls back to sRGB; without it, `B8G8R8A8_SRGB`/`R8G8B8A8_SRGB`/first-available. FIFO present mode, `min_image_count + 1`.
+- **HDR metadata**: after every (re)creation of an HDR swapchain, Rec. 2020 primaries, D65 white point, max luminance 1000 cd/m², MinLum 0.005, MaxCLL 1000, MaxFALL 400 are sent via `vkSetHdrMetadataEXT` (`apply_hdr_metadata`).
+- **Layout discipline**: with render passes gone, layout transitions are the frame loop's job. Swapchain images go `UNDEFINED → COLOR_ATTACHMENT → PRESENT_SRC` around the composite; offscreen colour targets are tracked by the engine between `COLOR_ATTACHMENT` and `SHADER_READ_ONLY`; depth buffers are transitioned `UNDEFINED → DEPTH_ATTACHMENT` per frame (contents discarded, they are cleared); shadow atlases toggle `DEPTH_READ_ONLY ↔ DEPTH_ATTACHMENT` via an engine-side state flag. `present_clear` performs the same dance for its one clear frame.
+- `Drop` waits idle and destroys swapchain → commands/sync → surface → debug messenger → device/instance, in that order.
 
 ### `Gpu` and resources (`gpu.rs`)
 
@@ -99,7 +100,7 @@ It allocates one primary command buffer from a transient `upload_pool`, begins i
 
 ### `CommandBuffer` (`command.rs`)
 
-A safe recording wrapper (`reset`, `begin`/`end`, `begin_render_pass` / `begin_render_pass_color` / `end_render_pass`, `set_viewport`/`set_scissor`, `bind_pipeline`, `bind_descriptor_sets`, `push_constants`, `bind_vertex_buffer`/`bind_index_buffer`, `draw`/`draw_indexed`). Index buffers use `UINT32`. `SyncObjects` holds per-frame `image_available` / `render_finished` semaphores and a signaled in-flight fence.
+A safe recording wrapper (`reset`, `begin`/`end`, `begin_rendering` / `end_rendering` (dynamic rendering: colour view + clear, optional depth view + clear, extent), `image_barrier2` / `image_barrier2_layers` (synchronization2), `set_viewport`/`set_scissor`, `bind_pipeline`, `bind_descriptor_sets`, `push_constants`, `bind_vertex_buffer`/`bind_index_buffer`, `draw`/`draw_indexed`). Index buffers use `UINT32`. `SyncObjects` holds per-frame `image_available` / `render_finished` semaphores and a signaled in-flight fence.
 
 ### Descriptors (`descriptor.rs`)
 
@@ -121,6 +122,8 @@ pub struct PipelineConfig<'a> {
   pub vertex_layout: &'a VertexLayout,
   pub descriptor_set_layouts: &'a [&'a DescriptorSetLayout],
   pub push_constant_size: u32,
+  pub color_formats: &'a [vk::Format],   // dynamic-rendering attachment formats
+  pub depth_format: Option<vk::Format>,
   pub depth_test: bool,
   pub depth_write: bool,
   pub depth_compare: vk::CompareOp,
@@ -130,26 +133,27 @@ pub struct PipelineConfig<'a> {
 }
 ```
 
-Graphics pipelines are triangle-list, fill mode, CCW front face, dynamic viewport/scissor, 1× multisampling. Blending is **premultiplied alpha** (`src = ONE`, `dst = ONE_MINUS_SRC_ALPHA`). Push constants (when `push_constant_size > 0`) span both vertex and fragment stages. SPIR-V bytes are validated (4-byte aligned, non-empty) and converted little-endian into `u32` words.
+Graphics pipelines are triangle-list, fill mode, CCW front face, dynamic viewport/scissor, 1× multisampling. Pipelines are created against attachment **formats** (`PipelineRenderingCreateInfo`), not render passes. Blending is **premultiplied alpha** (`src = ONE`, `dst = ONE_MINUS_SRC_ALPHA`). Push constants (when `push_constant_size > 0`) span both vertex and fragment stages. SPIR-V bytes are validated (4-byte aligned, non-empty) and converted little-endian into `u32` words.
 
-### `RenderTarget` (`target.rs`)
+### `RenderTarget` and `ShadowTarget` (`target.rs`)
 
 ```rust
-pub struct RenderTarget { /* color image+view, optional depth, render pass, framebuffer, extent, format */ }
+pub struct RenderTarget { /* color image+view, optional depth image+view, extent, format */ }
 
 impl RenderTarget {
   pub fn new(gpu, width, height, format, depth_format: Option<vk::Format>) -> Result<Self>;
   /// Recreate the attachments if the requested size differs.
   pub fn resize(&mut self, width, height) -> Result<()>;
-  pub fn render_pass(&self) -> vk::RenderPass;
-  pub fn framebuffer(&self) -> vk::Framebuffer;
   pub fn color_view(&self) -> &ImageView;
+  pub fn depth_view(&self) -> Option<&ImageView>;
   pub fn extent(&self) -> vk::Extent2D;
   pub fn format(&self) -> vk::Format;
 }
 ```
 
-The colour attachment is created with `COLOR_ATTACHMENT | SAMPLED` usage and its render pass ends in `SHADER_READ_ONLY_OPTIMAL` with an explicit subpass dependency making the write visible to a later fragment-shader pass — exactly what the composite pass needs. Keeping the render pass alive across resizes keeps pipelines valid; only attachments are recreated.
+The colour attachment is created with `COLOR_ATTACHMENT | SAMPLED` usage so the composite pass can sample it. With dynamic rendering there are no render passes to keep alive across resizes — only the attachments are recreated, and pipelines (format-based) stay valid.
+
+`ShadowTarget` is a layered `D32_SFLOAT` depth image (`DEPTH_STENCIL_ATTACHMENT | SAMPLED`) with one per-layer 2D view (`layer_view(layer)`) bound to `vkCmdBeginRendering`, a `sampled_view()` 2D-array view over all layers for sampling, and an optional `cube_view(base_layer)`.
 
 ## Unsafe isolation
 

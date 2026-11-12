@@ -50,32 +50,36 @@ pub struct ShaderRegistry {
 }
 
 impl ShaderRegistry {
-  /// Build the scene pipelines against `scene_render_pass` (the offscreen HDR
-  /// target) and the composite pipeline against the swapchain render pass.
-  /// `shadow_render_pass` is any `ShadowTarget`'s depth-only pass; all shadow
-  /// targets build identical, compatible passes.
+  /// Build the scene pipelines against the offscreen HDR formats, the shadow
+  /// pipeline against the depth-only shadow format, and the composite
+  /// pipeline against the swapchain's colour format.  With dynamic rendering
+  /// pipelines declare attachment formats instead of render passes.
   pub fn new(
     context: &Context,
-    scene_render_pass: vk::RenderPass,
-    shadow_render_pass: vk::RenderPass,
     global_layout: &DescriptorSetLayout,
     material_layout: &DescriptorSetLayout,
     composite_layout: &DescriptorSetLayout,
+    swapchain_format: vk::Format,
   ) -> Result<Self> {
     let vertex_layout = Vertex::layout();
     let scene_layouts = [global_layout, material_layout];
+
+    // The offscreen scene target: linear HDR colour + depth.
+    let scene_color_formats = [vk::Format::R16G16B16A16_SFLOAT];
+    let scene_depth_format = Some(vk::Format::D32_SFLOAT);
 
     let build =
       |fragment_spirv: &'static [u8], blend: bool, double_sided: bool| -> Result<Pipeline> {
         Pipeline::new(
           context.gpu_arc(),
-          scene_render_pass,
           &PipelineConfig {
             vertex_spirv: VERT,
             fragment_spirv,
             vertex_layout: &vertex_layout,
             descriptor_set_layouts: &scene_layouts,
             push_constant_size: 128,
+            color_formats: &scene_color_formats,
+            depth_format: scene_depth_format,
             depth_test: true,
             // Transparent objects test against the opaque depth buffer but do not
             // write to it, so overlapping panes still blend.
@@ -101,13 +105,14 @@ impl ShaderRegistry {
 
     let skybox = Pipeline::new(
       context.gpu_arc(),
-      scene_render_pass,
       &PipelineConfig {
         vertex_spirv: SKYBOX_VERT,
         fragment_spirv: SKYBOX_FRAG,
         vertex_layout: &vertex_layout,
         descriptor_set_layouts: &scene_layouts,
         push_constant_size: 128,
+        color_formats: &scene_color_formats,
+        depth_format: scene_depth_format,
         depth_test: true,
         depth_write: false,
         depth_compare: vk::CompareOp::ALWAYS,
@@ -125,30 +130,36 @@ impl ShaderRegistry {
       },
       attributes: Vec::new(),
     };
-    let composite = context.create_pipeline(&PipelineConfig {
-      vertex_spirv: COMPOSITE_VERT,
-      fragment_spirv: COMPOSITE_FRAG,
-      vertex_layout: &fullscreen_layout,
-      descriptor_set_layouts: &[global_layout, composite_layout],
-      push_constant_size: 0,
-      depth_test: false,
-      depth_write: false,
-      depth_compare: vk::CompareOp::ALWAYS,
-      cull_mode: vk::CullModeFlags::NONE,
-      blend: false,
-    })?;
+    let composite = Pipeline::new(
+      context.gpu_arc(),
+      &PipelineConfig {
+        vertex_spirv: COMPOSITE_VERT,
+        fragment_spirv: COMPOSITE_FRAG,
+        vertex_layout: &fullscreen_layout,
+        descriptor_set_layouts: &[global_layout, composite_layout],
+        push_constant_size: 0,
+        color_formats: std::slice::from_ref(&swapchain_format),
+        depth_format: None,
+        depth_test: false,
+        depth_write: false,
+        depth_compare: vk::CompareOp::ALWAYS,
+        cull_mode: vk::CullModeFlags::NONE,
+        blend: false,
+      },
+    )?;
 
     // Shadow pipeline: depth-only, no descriptor sets (light-view-projection
     // rides in push constants), no culling so shadow casters are complete.
     let shadow = Pipeline::new(
       context.gpu_arc(),
-      shadow_render_pass,
       &PipelineConfig {
         vertex_spirv: SHADOW_VERT,
         fragment_spirv: SHADOW_FRAG,
         vertex_layout: &SHADOW_VERTEX_LAYOUT(),
         descriptor_set_layouts: &[],
         push_constant_size: std::mem::size_of::<[[f32; 4]; 5]>() as u32,
+        color_formats: &[],
+        depth_format: Some(vk::Format::D32_SFLOAT),
         depth_test: true,
         depth_write: true,
         // Window depth grows with distance, so closer geometry wins with LESS.

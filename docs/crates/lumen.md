@@ -32,13 +32,14 @@ pub struct ShaderRegistry {
 impl ShaderRegistry {
   pub fn new(
     context: &Context,
-    scene_render_pass: vk::RenderPass,
     global_layout: &DescriptorSetLayout,
     material_layout: &DescriptorSetLayout,
     composite_layout: &DescriptorSetLayout,
+    swapchain_format: vk::Format,
   ) -> Result<Self>;
 
   pub fn composite(&self) -> &Pipeline;
+  pub fn shadow(&self) -> &Pipeline;
   pub fn get(&self, name: &str) -> Option<&Pipeline>;
   pub fn get_variant(&self, name: &str, blend: bool, double_sided: bool) -> Option<&Pipeline>;
 }

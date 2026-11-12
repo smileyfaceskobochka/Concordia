@@ -1,5 +1,44 @@
 # 🔥 Concordia Dev-Log (Kinda Sorta)
 
+## 📅 Dev‑Log Entry: 12.11.26 (Night, part two) - Vulkan 1.3: No More Render Passes
+
+The whole rendering stack moves to Vulkan 1.3 dynamic rendering and synchronization2: render passes, framebuffers and the legacy barrier API are gone from the engine.
+
+### What Achieved
+
+#### 1. Device
+* Instance and device now require **Vulkan 1.3** (`select_physical_device` skips older devices) and enable the core `dynamic_rendering` + `synchronization2` features alongside `shader_draw_parameters`.
+* `Context` no longer owns a render pass or framebuffers — it owns the swapchain image views, the raw image handles and the depth attachment, all of which bind directly to `vkCmdBeginRendering`.
+
+#### 2. Pipelines Bind Formats, Not Passes
+* `PipelineConfig` takes `color_formats: &[Format]` + `depth_format: Option<Format>` and builds with `PipelineRenderingCreateInfo` (`render_pass: null`). `lumen` builds the scene pipelines against the offscreen HDR format, the shadow pipeline against `D32_SFLOAT` with no colour attachment, and the composite against the swapchain format.
+* egui's renderer switches from `RenderMode::RenderPass` to `RenderMode::DynamicRendering`.
+
+#### 3. Everything Records `vkCmdBeginRendering`
+* `CommandBuffer::begin_rendering` (colour view + clear, optional depth view + clear, extent) and `end_rendering` replace the three `begin_render_pass*` variants. One entry serves the UI pass, the scene pass, the composite and each shadow layer's depth-only pass.
+* `RenderTarget`/`ShadowTarget` are pure attachment holders: images, views, extents — `resize` just recreates attachments, and pipelines (format-based) stay valid across resizes.
+
+#### 4. Synchronization2 Barriers and the Layout Dance
+* `cmd_pipeline_barrier2` (`ImageMemoryBarrier2`, stages2/access2) replaces the legacy barrier call. With render passes gone, layout transitions are the frame loop's explicit job:
+  - swapchain images: `UNDEFINED → COLOR_ATTACHMENT → PRESENT_SRC` around the composite;
+  - offscreen colour targets: tracked by the engine between `COLOR_ATTACHMENT` and `SHADER_READ_ONLY` (the composite samples them);
+  - depth buffers: `UNDEFINED → DEPTH_ATTACHMENT` per frame (contents discarded; they are cleared);
+  - shadow atlases: `DEPTH_READ_ONLY ↔ DEPTH_ATTACHMENT` via the existing state flag.
+* Smoke tests exercise all of it, including an HDR10 swapchain recreate mid-run (resize) with zero validation errors on RADV/NVIDIA.
+
+#### 5. Stats Warm-Up
+* The overlay's frame-time readout no longer reports the first frame — which carried one-time pipeline compilation — as a 440 ms outlier; the warm-up frame is excluded and the steady state shows through immediately.
+
+```sh
+CONCORDIA_HDR=1 cargo run -p nucleus --release   # PQ swapchain + dynamic rendering
+```
+
+<small>The render pass API was invented to make drivers fast in 2015. Three barrier structs and one begin call do the same job in 2026, and the engine's layout discipline is now written in one function instead of hidden inside subpass dependencies.</small>
+
+---
+
+
+
 ## 📅 Dev‑Log Entry: 12.11.26 (Night) - Scenes Save Themselves
 
 The scene format gained the write half: scenes and materials round-trip through RON, and the vigil inspector grows Save buttons.

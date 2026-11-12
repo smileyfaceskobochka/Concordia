@@ -61,9 +61,10 @@ struct PushConstants {
 1. `petra::create_window` (800×600, "Concordia – Scene"), `machina::Context::new` from raw window handles.
 2. `AssetManager`, camera setup, `create_descriptors` (layouts, pool, HDRI load, global UBO + set writes).
 3. Scene target: `RenderTarget` with `R16G16B16A16_SFLOAT` + `D32_SFLOAT` (linear HDR scene).
-4. Composite layout + sampler, then `ShaderRegistry::new`.
-5. Scene: `CONCORDIA_SCENE` text scene via `setup_scene_from_file`, else the built-in demo (`setup_scene`: skybox cube, DamagedHelmet, CommercialRefrigerator under a root, spinning gold centre cube with two children).
-6. `Overlay`, composite set writes, context/window stored.
+4. Composite layout + sampler.
+5. Scene: `CONCORDIA_SCENE` RON scene via `setup_scene_from_file`, else the built-in demo (`setup_scene`: skybox cube, DamagedHelmet, CommercialRefrigerator under a root, spinning gold centre cube with two children).
+6. Shadow atlases from the scene's `ShadowConfig` (dummy targets when disabled), then `ShaderRegistry::new` (format-based pipelines).
+7. `Overlay`, composite set writes, shadow descriptor writes, context/window stored.
 
 **Drop order matters**: `Engine` fields and `main`'s explicit teardown release GPU resources before the context, and the context before the window.
 

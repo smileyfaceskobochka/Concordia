@@ -13,11 +13,11 @@ use std::rc::Rc;
 use anyhow::{Context as _, Result};
 use basis::Vec3;
 use egui_ash_renderer::allocator::DefaultAllocator;
-use egui_ash_renderer::{Options, RenderMode, Renderer};
+use egui_ash_renderer::{DynamicRendering, Options, RenderMode, Renderer};
 use machina::{CommandBuffer, Context, ImageView, RenderTarget, vk};
 use memoria::{AlphaMode, Material};
 use petra::winit::window::Window;
-use scaena::{Entity, Scene, Transform};
+use scaena::{Entity, Light, LightKind, Scene, Transform};
 
 /// Per-frame values shown by the stats window.
 pub struct DebugStats<'a> {
@@ -52,6 +52,8 @@ pub struct Overlay {
   /// First transform seen for an entity, used by the per-property reset arrows.
   transform_defaults: HashMap<usize, Transform>,
   material_defaults: HashMap<usize, MaterialDefaults>,
+  /// Result of the last save action, shown next to the save buttons.
+  save_status: Option<Result<String, String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -98,7 +100,11 @@ impl Overlay {
       context.instance(),
       context.physical_device(),
       context.device_clone(),
-      RenderMode::RenderPass(target.render_pass()),
+      RenderMode::DynamicRendering(DynamicRendering {
+        color_attachment_format: vk::Format::R8G8B8A8_SRGB,
+        depth_attachment_format: None,
+        stencil_attachment_format: None,
+      }),
       Options {
         in_flight_frames: 2,
         enable_depth_test: false,
@@ -122,6 +128,7 @@ impl Overlay {
       hierarchy_search: String::new(),
       transform_defaults: HashMap::new(),
       material_defaults: HashMap::new(),
+      save_status: None,
     })
   }
 
@@ -154,7 +161,7 @@ impl Overlay {
     let output = egui.run_ui(raw_input, |ui| {
       if show_ui {
         self.stats_window(ui, &mut stats);
-        self.inspector_window(ui, scene, stats.gpu_name);
+        self.inspector_window(ui, scene, stats.gpu_name, *stats.exposure);
       }
     });
 
@@ -193,13 +200,17 @@ impl Overlay {
   }
 
   /// Record the tessellated UI into its own offscreen sRGB pass.
+  ///
+  /// Dynamic rendering: the caller transitions the target's colour image
+  /// into `COLOR_ATTACHMENT_OPTIMAL` (and back) around this call.
   pub fn record_ui(&mut self, command_buffer: &CommandBuffer) -> Result<()> {
     let extent = self.target.extent();
-    command_buffer.begin_render_pass_color(
-      self.target.render_pass(),
-      self.target.framebuffer(),
-      extent,
+    command_buffer.begin_rendering(
+      Some(self.target.color_view().raw()),
       [0.0, 0.0, 0.0, 0.0],
+      None,
+      0.0,
+      extent,
     );
     command_buffer.set_viewport(extent);
     command_buffer.set_scissor(extent);
@@ -214,7 +225,7 @@ impl Overlay {
       self.primitives.clear();
     }
 
-    command_buffer.end_render_pass();
+    command_buffer.end_rendering();
     Ok(())
   }
 
@@ -275,7 +286,13 @@ impl Overlay {
       });
   }
 
-  fn inspector_window(&mut self, ui: &mut egui::Ui, scene: &mut Scene, gpu_name: &str) {
+  fn inspector_window(
+    &mut self,
+    ui: &mut egui::Ui,
+    scene: &mut Scene,
+    gpu_name: &str,
+    exposure: f32,
+  ) {
     let _ = gpu_name;
     egui::Window::new("Scene Inspector")
       .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
@@ -338,6 +355,22 @@ impl Overlay {
                 }
               });
           });
+
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+          let save = ui
+            .add_enabled(
+              !scene.is_empty(),
+              egui::Button::new(egui::RichText::new("Save scene").small()),
+            )
+            .on_hover_text("Write the current scene to assets/scenes/<name>.scn.ron as pretty RON")
+            .clicked();
+          if save {
+            self.save_status =
+              Some(save_scene_now(scene, exposure).map_err(|error| format!("{error:#}")));
+          }
+          self.save_status_label(ui);
+        });
 
         ui.separator();
 
@@ -453,12 +486,25 @@ impl Overlay {
             material_defaults,
             &property_search,
             mesh_summary,
+            &mut self.save_status,
           );
         }
         if deselect {
           self.selected_entity = None;
         }
       });
+  }
+
+  /// Show the result of the last save action, if any.
+  fn save_status_label(&self, ui: &mut egui::Ui) {
+    let Some(status) = &self.save_status else {
+      return;
+    };
+    let (text, color) = match status {
+      Ok(path) => (path.clone(), egui::Color32::from_rgb(120, 210, 120)),
+      Err(error) => (error.clone(), egui::Color32::from_rgb(230, 120, 120)),
+    };
+    ui.label(egui::RichText::new(text).small().color(color));
   }
 }
 
@@ -744,6 +790,7 @@ fn draw_inspector(
   material_defaults: Option<MaterialDefaults>,
   search: &str,
   mesh_summary: Option<(u32, u32)>,
+  save_status: &mut Option<Result<String, String>>,
 ) -> bool {
   let mut deselect = false;
 
@@ -920,7 +967,7 @@ fn draw_inspector(
           alpha_cutoff: 0.5,
           double_sided: false,
         });
-        draw_material(ui, &material, defaults, search);
+        draw_material(ui, &material, defaults, search, save_status);
       });
   }
 
@@ -955,6 +1002,7 @@ fn draw_material(
   material: &Rc<RefCell<Material>>,
   defaults: MaterialDefaults,
   search: &str,
+  save_status: &mut Option<Result<String, String>>,
 ) {
   let mut material = material.borrow_mut();
 
@@ -982,6 +1030,17 @@ fn draw_material(
       .small()
       .color(egui::Color32::from_rgb(140, 140, 145)),
   );
+
+  ui.add_space(2.0);
+  ui.horizontal(|ui| {
+    if ui
+      .small_button("Save material")
+      .on_hover_text("Write this material to assets/materials/<id>.mat.ron as pretty RON")
+      .clicked()
+    {
+      *save_status = Some(save_material_now(&material).map_err(|error| format!("{error:#}")));
+    }
+  });
 
   egui::Grid::new("material_grid")
     .num_columns(3)
@@ -1280,6 +1339,226 @@ fn draw_material(
           ui.end_row();
         }
       });
+  }
+}
+
+/// The name given to saved scenes; the runtime scene graph carries no
+/// scene-level name, so saved files always start from this one.
+const SAVED_SCENE_NAME: &str = "Saved Scene";
+
+/// Serialize the runtime scene into a `tabula::SceneDocument` and write it to
+/// `assets/scenes/<name>.scn.ron`; returns the path for the status line.
+fn save_scene_now(scene: &Scene, exposure: f32) -> Result<String> {
+  let document = scene_document(scene, exposure);
+  let path = basis::asset(format!(
+    "scenes/{}.scn.ron",
+    sanitize_file_name(&document.name)
+  ));
+  if let Some(parent) = path.parent() {
+    std::fs::create_dir_all(parent)
+      .with_context(|| format!("failed to create {}", parent.display()))?;
+  }
+  tabula::save_file(&document, &path)?;
+  Ok(path.display().to_string())
+}
+
+/// Write one runtime material to `assets/materials/<id>.mat.ron`; returns the
+/// path for the status line.
+fn save_material_now(material: &Material) -> Result<String> {
+  let id = if material.name.is_empty() {
+    "material"
+  } else {
+    material.name.as_str()
+  };
+  let path = basis::asset(format!("materials/{}.mat.ron", sanitize_file_name(id)));
+  if let Some(parent) = path.parent() {
+    std::fs::create_dir_all(parent)
+      .with_context(|| format!("failed to create {}", parent.display()))?;
+  }
+  tabula::save_material_file(&path, &material_def(material, id.to_string()))?;
+  Ok(path.display().to_string())
+}
+
+/// Build a `tabula::SceneDocument` from the runtime scene graph.
+///
+/// What can be reconstructed: node names, transforms (rotations are stored in
+/// radians at runtime and saved back in degrees), visibility, mesh/material
+/// references, lights and the material registry (one entry per unique
+/// material, named after the material).  What cannot: colliders (they live in
+/// `physica`, outside the scene graph), glTF model imports (they were already
+/// expanded into plain nodes) and texture paths (not retained at runtime), so
+/// saved meshes reference the `cube` primitive and saved materials carry
+/// factors only.
+fn scene_document(scene: &Scene, exposure: f32) -> tabula::SceneDocument {
+  let mut materials = MaterialCollector::default();
+  for entity in scene.entities() {
+    if let Some(material) = &entity.material {
+      materials.record(material);
+    }
+  }
+
+  let nodes = (0..scene.len())
+    .filter(|&index| scene.entities()[index].parent.is_none())
+    .map(|index| node_def(scene, index, &materials))
+    .collect();
+
+  tabula::SceneDocument {
+    name: SAVED_SCENE_NAME.to_string(),
+    scene: tabula::SceneSettings {
+      exposure: Some(exposure),
+      background: None,
+    },
+    camera: tabula::CameraDef::default(),
+    environment: tabula::EnvironmentDef::default(),
+    materials: materials.defs,
+    meshes: Vec::new(),
+    nodes,
+  }
+}
+
+/// Recursively turn a runtime node into its scene-format definition.
+fn node_def(scene: &Scene, index: usize, materials: &MaterialCollector) -> tabula::NodeDef {
+  let entity = &scene.entities()[index];
+  let transform = &entity.transform;
+  let to_degrees = |value: Vec3| value.to_array().map(f32::to_degrees);
+
+  tabula::NodeDef {
+    name: entity.name.clone(),
+    visible: entity.visible,
+    transform: tabula::TransformDef {
+      // Identity values are omitted so saved scenes stay readable.
+      position: (transform.position != Vec3::ZERO).then_some(transform.position.to_array()),
+      rotation: (transform.rotation != Vec3::ZERO).then(|| to_degrees(transform.rotation)),
+      scale: (transform.scale != Vec3::ONE).then_some(transform.scale.to_array()),
+      angular_velocity: (transform.angular_velocity != Vec3::ZERO)
+        .then(|| to_degrees(transform.angular_velocity)),
+    },
+    mesh: entity.mesh.as_ref().map(|_| tabula::MeshRefDef {
+      // Runtime meshes carry no name, and the text loader resolves only the
+      // procedural `cube`; see `scene_document` for the limitations.
+      primitive: Some("cube".to_string()),
+      material: entity
+        .material
+        .as_ref()
+        .map(|material| materials.ids[&(Rc::as_ptr(material) as usize)].clone()),
+    }),
+    model: None,
+    light: entity.light.as_ref().map(light_def),
+    collider: None,
+    children: entity
+      .children
+      .iter()
+      .map(|&child| node_def(scene, child, materials))
+      .collect(),
+  }
+}
+
+/// Convert a runtime light into its scene-format definition.
+fn light_def(light: &Light) -> tabula::LightDef {
+  let spot = light.kind == LightKind::Spot;
+  tabula::LightDef {
+    kind: Some(match light.kind {
+      LightKind::Directional => tabula::LightKindDef::Directional,
+      LightKind::Point => tabula::LightKindDef::Point,
+      LightKind::Spot => tabula::LightKindDef::Spot,
+    }),
+    color: Some(light.color.to_array()),
+    intensity: Some(light.intensity),
+    range: Some(light.range),
+    // Cone angles only apply to spot lights; zero elsewhere is noise.
+    inner: spot.then_some(light.inner_degrees),
+    outer: spot.then_some(light.outer_degrees),
+    cast_shadows: light.cast_shadows,
+    shadow_far: (light.shadow_far != 0.0).then_some(light.shadow_far),
+  }
+}
+
+/// Convert a runtime material into its scene-format definition.
+fn material_def(material: &Material, id: String) -> tabula::MaterialDef {
+  tabula::MaterialDef {
+    id,
+    shader: Some(material.shader_name.clone()),
+    albedo: Some(material.base_color),
+    // Texture paths are not retained by the runtime assets.
+    albedo_map: None,
+    normal_map: None,
+    metallic_roughness_map: None,
+    ao_map: None,
+    emissive_map: None,
+    emissive: Some(material.emissive_factor),
+    emissive_power: Some(material.emissive_strength),
+    roughness: Some(material.roughness),
+    metallic: Some(material.metallic),
+    normal_scale: Some(material.normal_scale),
+    transmission: Some(material.transmission),
+    clearcoat: Some(material.clearcoat),
+    clearcoat_roughness: Some(material.clearcoat_roughness),
+    double_sided: Some(material.double_sided),
+    alpha_cutoff: Some(material.alpha_cutoff),
+    alpha: Some(match material.alpha_mode {
+      AlphaMode::Opaque => tabula::AlphaModeDef::Opaque,
+      AlphaMode::Mask => tabula::AlphaModeDef::Mask,
+      AlphaMode::Blend => tabula::AlphaModeDef::Blend,
+    }),
+  }
+}
+
+/// Collects the unique materials of a scene, assigning fallback ids to
+/// unnamed ones and de-duplicating the names.
+#[derive(Default)]
+struct MaterialCollector {
+  /// Shared-pointer address -> saved material id.
+  ids: HashMap<usize, String>,
+  defs: Vec<tabula::MaterialDef>,
+}
+
+impl MaterialCollector {
+  fn record(&mut self, material: &Rc<RefCell<Material>>) {
+    let key = Rc::as_ptr(material) as usize;
+    if self.ids.contains_key(&key) {
+      return;
+    }
+    let borrowed = material.borrow();
+    let id = unique_material_id(&borrowed, &self.ids, self.defs.len());
+    self.ids.insert(key, id.clone());
+    self.defs.push(material_def(&borrowed, id));
+  }
+}
+
+/// The material's own name, or `material_<index>` when unnamed, with a
+/// numeric suffix when the name is already taken by another material.
+fn unique_material_id(material: &Material, taken: &HashMap<usize, String>, index: usize) -> String {
+  let base = if material.name.is_empty() {
+    format!("material_{index}")
+  } else {
+    material.name.clone()
+  };
+  let mut id = base.clone();
+  let mut suffix = 2;
+  while taken.values().any(|value| *value == id) {
+    id = format!("{base}_{suffix}");
+    suffix += 1;
+  }
+  id
+}
+
+/// Lowercase a name and replace everything outside `[a-z0-9-]` with `_`,
+/// collapsing repeats, for use in generated file names.
+fn sanitize_file_name(name: &str) -> String {
+  let mut sanitized = String::new();
+  for character in name.chars() {
+    let character = character.to_ascii_lowercase();
+    if character.is_ascii_alphanumeric() || character == '-' {
+      sanitized.push(character);
+    } else if !sanitized.is_empty() && !sanitized.ends_with('_') {
+      sanitized.push('_');
+    }
+  }
+  let trimmed = sanitized.trim_matches('_');
+  if trimmed.is_empty() {
+    "scene".to_string()
+  } else {
+    trimmed.to_string()
   }
 }
 

@@ -92,95 +92,109 @@ impl CommandBuffer {
       .context("failed to end command buffer")
   }
 
-  pub fn begin_render_pass(
+  /// Begin dynamic rendering with one colour attachment (optionally depth).
+  ///
+  /// Replaces render passes entirely (Vulkan 1.3 `dynamic_rendering`): the
+  /// caller transitions the attachment images into their attachment layouts
+  /// with `image_barrier2` and back afterwards.
+  pub fn begin_rendering(
     &self,
-    render_pass: vk::RenderPass,
-    framebuffer: vk::Framebuffer,
+    color_view: Option<vk::ImageView>,
+    color_clear: [f32; 4],
+    depth_view: Option<vk::ImageView>,
+    depth_clear: f32,
     extent: vk::Extent2D,
-    color: [f32; 4],
-    depth: f32,
   ) {
-    let clears = [
-      vk::ClearValue {
-        color: vk::ClearColorValue { float32: color },
-      },
-      vk::ClearValue {
-        depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 },
-      },
-    ];
-    self.begin_render_pass_with_clears(render_pass, framebuffer, extent, &clears);
-  }
+    let color_attachments = color_view.map(|view| {
+      vk::RenderingAttachmentInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue {
+          color: vk::ClearColorValue { float32: color_clear },
+        })
+    });
 
-  /// Begin a render pass with a single colour attachment (no depth).
-  pub fn begin_render_pass_color(
-    &self,
-    render_pass: vk::RenderPass,
-    framebuffer: vk::Framebuffer,
-    extent: vk::Extent2D,
-    color: [f32; 4],
-  ) {
-    let clears = [vk::ClearValue {
-      color: vk::ClearColorValue { float32: color },
-    }];
-    self.begin_render_pass_with_clears(render_pass, framebuffer, extent, &clears);
-  }
+    let depth_attachment = depth_view.map(|view| {
+      vk::RenderingAttachmentInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue {
+          depth_stencil: vk::ClearDepthStencilValue {
+            depth: depth_clear,
+            stencil: 0,
+          },
+        })
+    });
 
-  /// Begin a render pass with a single depth attachment (shadow maps).
-  pub fn begin_render_pass_depth(
-    &self,
-    render_pass: vk::RenderPass,
-    framebuffer: vk::Framebuffer,
-    extent: vk::Extent2D,
-    depth: f32,
-  ) {
-    let clears = [vk::ClearValue {
-      depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 },
-    }];
-    self.begin_render_pass_with_clears(render_pass, framebuffer, extent, &clears);
-  }
-
-  fn begin_render_pass_with_clears(
-    &self,
-    render_pass: vk::RenderPass,
-    framebuffer: vk::Framebuffer,
-    extent: vk::Extent2D,
-    clears: &[vk::ClearValue],
-  ) {
-    let info = vk::RenderPassBeginInfo::default()
-      .render_pass(render_pass)
-      .framebuffer(framebuffer)
+    let mut rendering_info = vk::RenderingInfo::default()
       .render_area(vk::Rect2D {
         offset: vk::Offset2D { x: 0, y: 0 },
         extent,
       })
-      .clear_values(clears);
+      .layer_count(1);
+    if let Some(attachments) = color_attachments.as_ref() {
+      rendering_info = rendering_info.color_attachments(std::slice::from_ref(attachments));
+    }
+    if let Some(attachment) = depth_attachment.as_ref() {
+      rendering_info = rendering_info.depth_attachment(attachment);
+    }
+
     unsafe {
-      self
-        .gpu
-        .device()
-        .cmd_begin_render_pass(self.raw, &info, vk::SubpassContents::INLINE);
+      self.gpu.device().cmd_begin_rendering(self.raw, &rendering_info);
     }
   }
 
-  pub fn end_render_pass(&self) {
-    unsafe { self.gpu.device().cmd_end_render_pass(self.raw) };
+  pub fn end_rendering(&self) {
+    unsafe { self.gpu.device().cmd_end_rendering(self.raw) };
   }
 
-  /// Record one full-image layout barrier, used by the frame loop to toggle
-  /// shadow maps between `DEPTH_ATTACHMENT` and `DEPTH_READ_ONLY`.
+  /// Record one full-image layout barrier (synchronization2), used by the
+  /// frame loop to toggle attachments between attachment, sampled and
+  /// present layouts.
   #[allow(clippy::too_many_arguments)]
-  pub fn image_barrier(
+  pub fn image_barrier2(
+    &self,
+    image: vk::Image,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    src_stage: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+    aspect: vk::ImageAspectFlags,
+  ) {
+    self.image_barrier2_layers(
+      image,
+      old_layout,
+      new_layout,
+      1,
+      src_stage,
+      src_access,
+      dst_stage,
+      dst_access,
+      aspect,
+    );
+  }
+
+  /// Multi-layer variant of [`Self::image_barrier2`] (shadow atlases).
+  #[allow(clippy::too_many_arguments)]
+  pub fn image_barrier2_layers(
     &self,
     image: vk::Image,
     old_layout: vk::ImageLayout,
     new_layout: vk::ImageLayout,
     layer_count: u32,
-    src_stage: vk::PipelineStageFlags,
-    src_access: vk::AccessFlags,
-    dst_stage: vk::PipelineStageFlags,
-    dst_access: vk::AccessFlags,
+    src_stage: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+    aspect: vk::ImageAspectFlags,
   ) {
-    let barrier = vk::ImageMemoryBarrier::default()
+    let barrier = vk::ImageMemoryBarrier2::default()
       .old_layout(old_layout)
       .new_layout(new_layout)
       .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -188,24 +202,24 @@ impl CommandBuffer {
       .image(image)
       .subresource_range(
         vk::ImageSubresourceRange::default()
-          .aspect_mask(vk::ImageAspectFlags::DEPTH)
+          .aspect_mask(aspect)
           .base_mip_level(0)
           .level_count(1)
           .base_array_layer(0)
           .layer_count(layer_count),
       )
+      .src_stage_mask(src_stage)
       .src_access_mask(src_access)
+      .dst_stage_mask(dst_stage)
       .dst_access_mask(dst_access);
+    let dependency = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(
+      &barrier,
+    ));
     unsafe {
-      self.gpu.device().cmd_pipeline_barrier(
-        self.raw,
-        src_stage,
-        dst_stage,
-        vk::DependencyFlags::empty(),
-        &[],
-        &[],
-        &[barrier],
-      );
+      self
+        .gpu
+        .device()
+        .cmd_pipeline_barrier2(self.raw, &dependency);
     }
   }
 
