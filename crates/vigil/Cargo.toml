@@ -1,6 +1,16 @@
 [package]
 name = "vigil"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+basis.workspace = true
+egui.workspace = true
+egui-ash-renderer.workspace = true
+egui-winit.workspace = true
+machina.workspace = true
+memoria.workspace = true
+petra.workspace = true
+scaena.workspace = true

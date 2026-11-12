@@ -1,2 +1,4 @@
-/build
-/thirdpartytarget/
+/build/
+/target/
+# Generated at first launch (BRDF LUT bake)
+/assets/cache/
