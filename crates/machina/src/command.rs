@@ -125,6 +125,20 @@ impl CommandBuffer {
     self.begin_render_pass_with_clears(render_pass, framebuffer, extent, &clears);
   }
 
+  /// Begin a render pass with a single depth attachment (shadow maps).
+  pub fn begin_render_pass_depth(
+    &self,
+    render_pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    extent: vk::Extent2D,
+    depth: f32,
+  ) {
+    let clears = [vk::ClearValue {
+      depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 },
+    }];
+    self.begin_render_pass_with_clears(render_pass, framebuffer, extent, &clears);
+  }
+
   fn begin_render_pass_with_clears(
     &self,
     render_pass: vk::RenderPass,
@@ -150,6 +164,49 @@ impl CommandBuffer {
 
   pub fn end_render_pass(&self) {
     unsafe { self.gpu.device().cmd_end_render_pass(self.raw) };
+  }
+
+  /// Record one full-image layout barrier, used by the frame loop to toggle
+  /// shadow maps between `DEPTH_ATTACHMENT` and `DEPTH_READ_ONLY`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn image_barrier(
+    &self,
+    image: vk::Image,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    layer_count: u32,
+    src_stage: vk::PipelineStageFlags,
+    src_access: vk::AccessFlags,
+    dst_stage: vk::PipelineStageFlags,
+    dst_access: vk::AccessFlags,
+  ) {
+    let barrier = vk::ImageMemoryBarrier::default()
+      .old_layout(old_layout)
+      .new_layout(new_layout)
+      .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+      .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+      .image(image)
+      .subresource_range(
+        vk::ImageSubresourceRange::default()
+          .aspect_mask(vk::ImageAspectFlags::DEPTH)
+          .base_mip_level(0)
+          .level_count(1)
+          .base_array_layer(0)
+          .layer_count(layer_count),
+      )
+      .src_access_mask(src_access)
+      .dst_access_mask(dst_access);
+    unsafe {
+      self.gpu.device().cmd_pipeline_barrier(
+        self.raw,
+        src_stage,
+        dst_stage,
+        vk::DependencyFlags::empty(),
+        &[],
+        &[],
+        &[barrier],
+      );
+    }
   }
 
   pub fn set_viewport(&self, extent: vk::Extent2D) {

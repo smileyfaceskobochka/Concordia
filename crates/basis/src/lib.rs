@@ -37,3 +37,36 @@ pub fn assets_dir() -> PathBuf {
 pub fn asset(path: impl AsRef<Path>) -> PathBuf {
   assets_dir().join(path)
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn safe_normalize_returns_a_unit_vector() {
+    let v = safe_normalize(Vec3::new(3.0, 0.0, 4.0));
+    assert!((v.x - 0.6).abs() < 1e-6, "x = {}", v.x);
+    assert!(v.y.abs() < 1e-6, "y = {}", v.y);
+    assert!((v.z - 0.8).abs() < 1e-6, "z = {}", v.z);
+    assert!((v.length() - 1.0).abs() < 1e-6);
+  }
+
+  #[test]
+  fn safe_normalize_falls_back_to_zero_for_degenerate_input() {
+    assert_eq!(safe_normalize(Vec3::ZERO), Vec3::ZERO);
+    // 1e-24 squared length is below the 1e-20 cutoff.
+    assert_eq!(safe_normalize(Vec3::new(0.0, 1e-12, 0.0)), Vec3::ZERO);
+  }
+
+  #[test]
+  fn assets_dir_defaults_to_the_workspace_asset_tree() {
+    assert!(assets_dir().ends_with("assets"));
+  }
+
+  #[test]
+  fn asset_joins_paths_relative_to_the_asset_directory() {
+    let path = asset("meshes/cube.obj");
+    assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("cube.obj"));
+    assert!(path.ends_with("assets/meshes/cube.obj"));
+  }
+}

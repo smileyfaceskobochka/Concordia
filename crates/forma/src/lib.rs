@@ -258,3 +258,117 @@ impl MeshData {
     Self { vertices, indices }
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use machina::vk;
+
+  fn format_components(format: vk::Format) -> u32 {
+    match format {
+      vk::Format::R32_SFLOAT => 1,
+      vk::Format::R32G32_SFLOAT => 2,
+      vk::Format::R32G32B32_SFLOAT => 3,
+      vk::Format::R32G32B32A32_SFLOAT => 4,
+      _ => panic!("unexpected format {format:?}"),
+    }
+  }
+
+  #[test]
+  fn vertex_layout_binds_the_whole_vertex_on_binding_zero() {
+    let layout = Vertex::layout();
+    assert_eq!(layout.binding.binding, 0);
+    assert_eq!(layout.binding.stride, size_of::<Vertex>() as u32);
+    assert_eq!(layout.binding.input_rate, vk::VertexInputRate::VERTEX);
+  }
+
+  #[test]
+  fn vertex_layout_attributes_are_dense_and_tight_packed() {
+    let layout = Vertex::layout();
+    let formats = [
+      vk::Format::R32G32B32_SFLOAT, // position
+      vk::Format::R32G32B32_SFLOAT, // color
+      vk::Format::R32G32B32_SFLOAT, // normal
+      vk::Format::R32G32_SFLOAT,    // tex_coord
+      vk::Format::R32G32B32A32_SFLOAT, // tangent
+    ];
+    assert_eq!(layout.attributes.len(), formats.len());
+
+    let mut offset = 0;
+    for (index, attribute) in layout.attributes.iter().enumerate() {
+      assert_eq!(attribute.binding, 0);
+      assert_eq!(attribute.location, index as u32);
+      assert_eq!(attribute.format, formats[index]);
+      assert_eq!(attribute.offset, offset);
+      offset += format_components(formats[index]) * 4;
+    }
+
+    // The packed attributes must exactly fill the vertex.
+    assert_eq!(offset, size_of::<Vertex>() as u32);
+  }
+
+  #[test]
+  fn cube_has_24_vertices_and_36_indices() {
+    let mesh = MeshData::cube();
+    assert_eq!(mesh.vertices.len(), 24);
+    assert_eq!(mesh.indices.len(), 36);
+    // Every index references an existing vertex.
+    assert!(mesh.indices.iter().all(|&index| index < 24));
+  }
+
+  #[test]
+  fn cube_positions_stay_within_the_unit_cube() {
+    let mesh = MeshData::cube();
+    for vertex in &mesh.vertices {
+      for component in vertex.position {
+        assert!(
+          (-0.5..=0.5).contains(&component),
+          "position {} out of range",
+          component
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn cube_normals_are_unit_length_and_faces_have_distinct_corners() {
+    let mesh = MeshData::cube();
+
+    // Faces are authored as 6 consecutive blocks of 4 corners sharing a normal.
+    for face in mesh.vertices.chunks_exact(4) {
+      let normal = Vec3::from_array(face[0].normal);
+      assert!((normal.length() - 1.0).abs() < 1e-6);
+
+      for vertex in face {
+        assert_eq!(vertex.normal, face[0].normal, "face normals must agree");
+      }
+
+      for i in 0..4 {
+        for j in (i + 1)..4 {
+          assert_ne!(
+            face[i].position,
+            face[j].position,
+            "face corners must be distinct"
+          );
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn cube_tangents_are_unit_length_and_perpendicular_to_normals() {
+    let mesh = MeshData::cube();
+    for vertex in &mesh.vertices {
+      let tangent = Vec3::from_array([vertex.tangent[0], vertex.tangent[1], vertex.tangent[2]]);
+      let normal = Vec3::from_array(vertex.normal);
+      assert!(
+        (tangent.length() - 1.0).abs() < 1e-6,
+        "tangent {tangent:?} not unit"
+      );
+      assert!(
+        tangent.dot(normal).abs() < 1e-6,
+        "tangent not perpendicular to normal"
+      );
+    }
+  }
+}

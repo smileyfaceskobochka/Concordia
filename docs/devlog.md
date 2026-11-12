@@ -1,5 +1,38 @@
 # 🔥 Concordia Dev-Log (Kinda Sorta)
 
+## 📅 Dev‑Log Entry: 12.11.26 (Late Night) - Shadows Without Comparison Samplers
+
+The engine now casts shadows from all three light kinds — cascaded maps for the directional sun, six-face atlases for point lights and 2D-array layers for spots — entirely with manual depth reconstruction and PCF. No comparison samplers, no hardware cube sampling, and every shadow parameter authored by the scene.
+
+### What Achieved
+
+#### 1. Scene-Driven Configuration
+* Shadow resolutions (2048² directional atlas with one cascade per layer, 1024² point atlas with six layers per light, 1024² spots), the shadow near plane (0.05) and the cascade split fractions all come from the scene's `environment` block and flow into the shaders through a new `shadowTexel`/`cascadeSplits` section of the UBO. The engine keeps only capability limits: atlas layer counts.
+* Lights author `cast_shadows` (default on) and `shadow_far` (0 = auto, falling back to the light's range). The first shadow-casting directional owns the CSM; the first two point and spot lights take atlas slots, advertised to the shader through `GpuLight.params.z`.
+
+#### 2. Depth-Only Rendering
+* `machina::ShadowTarget`: a layered `D32_SFLOAT` depth image with one framebuffer per layer and a `DEPTH_ATTACHMENT → DEPTH_ATTACHMENT` render pass; the frame loop toggles the atlases between attachment and `DEPTH_READ_ONLY` layouts with explicit barriers tracked by an engine-side state flag, since one command buffer contains both the shadow passes and the sampling scene pass.
+* A dedicated shadow pipeline: position-only vertex input, empty descriptor sets, an 80-byte push constant (`lightVP * model`), depth write on, no culling. A depth-only fragment stage keeps the pipeline valid.
+* `draw_frame` renders each assigned slot — 4 cascade layers, 6 faces per point slot, 1 layer per spot — with the same opaque renderables the scene pass draws (skybox and transparent skipped).
+
+#### 3. Convention Discipline
+* Everything is GL-style (z_ndc ∈ [-1, 1], window depth = 0.5·z_ndc + 0.5), so the fragment shader reconstructs depth analytically: cascade/spot samples compare against `0.5·z_ndc + 0.5` from the light matrices in the UBO; point lights compute `z_ndc` from the view-space distance along the face axis with the same perspective math the CPU projection used.
+* Point faces are plain 2D-array layers rendered through `look_at` views built from shared CPU/shader `FACE_*` basis tables and sampled with a manual face mapping — hardware `SamplerCube` is never touched, so the GL/Vulkan cube convention mismatch cannot happen.
+* PCF is a hand-rolled 3×3 tap with slope-scaled bias; cascade selection by fragment view depth against the scene's split fractions.
+
+#### 4. A Latent Layout Bug
+* `GlobalUniforms` still carried the old `lightDir`/`lightColor` fields the shader struct had already dropped — every field after them was misaligned in the UBO. Removing them aligns Rust and Slang layouts field-for-field again (the multi-light commit's smoke tests ran, but the visible result was silently wrong).
+
+```sh
+CONCORDIA_SCENE=scenes/cornell_box.ron cargo run -p nucleus   # point-light shadows in the box
+```
+
+<small>Shadows used to be the milestone that needed a week of conventions doc. The conventions doc ended up being eight bullet points, four of them "GL-style, everywhere, no exceptions".</small>
+
+---
+
+
+
 ## 📅 Dev‑Log Entry: 12.11.26 (Even Later) - Scenes Speak RON Now
 
 The hand-rolled `.cscn` parser is gone. Scenes are RON documents now, deserialized by `serde` into compile-time-checked structs — which also became the vehicle for the "everything scene-authorable" rule: shadow configuration now lives in the scene, not in engine constants.

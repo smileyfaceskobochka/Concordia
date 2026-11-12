@@ -124,3 +124,89 @@ impl Input {
     self.mouse_delta = Vec2::ZERO;
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use winit::event::{DeviceId, ElementState, MouseButton};
+
+  // NOTE: synthetic `WindowEvent::KeyboardInput` events cannot be built in
+  // winit 0.30 (the `KeyEvent` struct carries a private
+  // `platform_specific` field and exposes no constructor), so the
+  // press/held/release transitions are exercised against the mouse path
+  // and the capture flag, which only need constructible events.
+
+  fn mouse_press() -> WindowEvent {
+    WindowEvent::MouseInput {
+      device_id: DeviceId::dummy(),
+      state: ElementState::Pressed,
+      button: MouseButton::Left,
+    }
+  }
+
+  fn mouse_release() -> WindowEvent {
+    WindowEvent::MouseInput {
+      device_id: DeviceId::dummy(),
+      state: ElementState::Released,
+      button: MouseButton::Left,
+    }
+  }
+
+  fn mouse_motion(x: f64, y: f64) -> DeviceEvent {
+    DeviceEvent::MouseMotion { delta: (x, y) }
+  }
+
+  #[test]
+  fn mouse_press_enters_capture_mode_and_release_keeps_it() {
+    let mut input = Input::default();
+    assert!(!input.is_captured());
+
+    // Clicking the viewport enters capture mode without needing a Window.
+    input.on_window_event(&mouse_press());
+    assert!(input.is_captured());
+
+    // Releasing the button does not leave capture mode.
+    input.on_window_event(&mouse_release());
+    assert!(input.is_captured());
+
+    // Pressing again while captured is a no-op.
+    input.on_window_event(&mouse_press());
+    assert!(input.is_captured());
+  }
+
+  #[test]
+  fn mouse_delta_accumulates_only_while_captured() {
+    let mut input = Input::default();
+
+    // Uncaptured: raw mouse motion never accumulates.
+    input.on_device_event(&mouse_motion(1.5, -2.5));
+    assert_eq!(input.mouse_delta(), Vec2::ZERO);
+
+    input.on_window_event(&mouse_press());
+
+    // Captured: deltas accumulate across device events.
+    input.on_device_event(&mouse_motion(1.0, 2.0));
+    input.on_device_event(&mouse_motion(0.25, -1.0));
+    let delta = input.mouse_delta();
+    assert!((delta.x - 1.25).abs() < 1e-6, "x = {}", delta.x);
+    assert!((delta.y - 1.0).abs() < 1e-6, "y = {}", delta.y);
+  }
+
+  #[test]
+  fn end_frame_resets_the_mouse_delta_but_keeps_capture() {
+    let mut input = Input::default();
+    input.on_window_event(&mouse_press());
+    input.on_device_event(&mouse_motion(3.0, 4.0));
+
+    input.end_frame();
+    assert_eq!(input.mouse_delta(), Vec2::ZERO);
+    assert!(input.is_captured(), "capture mode survives the frame");
+  }
+
+  #[test]
+  fn a_fresh_input_reports_no_delta_and_no_capture() {
+    let input = Input::default();
+    assert_eq!(input.mouse_delta(), Vec2::ZERO);
+    assert!(!input.is_captured());
+  }
+}

@@ -14,13 +14,20 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
-use basis::{Mat4, Vec3};
+use basis::{Mat4, Vec3, Vec4};
 use bytemuck::{Pod, Zeroable};
 use forma::MeshData;
 use lumen::ShaderRegistry;
+
+// GL-convention projection helpers (z_ndc in [-1, 1], Y-up) — the same
+// convention the main camera and the shadow shaders use.
+use basis::glam::camera::rh::proj as gl_proj;
+use basis::glam::camera::rh::view as gl_view;
+
 use machina::{
   AcquireStatus, Buffer, CommandBuffer, Context, DescriptorBinding, DescriptorPool, DescriptorSet,
-  DescriptorSetLayout, MemoryKind, PresentStatus, RenderTarget, Sampler, SamplerDesc, vk,
+  DescriptorSetLayout, ImageView, MemoryKind, Pipeline, PresentStatus, RenderTarget, Sampler,
+  SamplerDesc, ShadowTarget, vk,
 };
 use memoria::{
   AlphaMode, AssetManager, Environment, GltfAnimationPath, GltfAnimationValues, Material, MeshAsset,
@@ -82,9 +89,7 @@ impl LightGpu {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GlobalUniforms {
-  light_dir: [f32; 4],
   view_pos: [f32; 4],
-  light_color: [f32; 4],
   view: [[f32; 4]; 4],
   proj: [[f32; 4]; 4],
   exposure: f32,
@@ -99,6 +104,14 @@ struct GlobalUniforms {
   /// Number of valid entries in the light storage buffer (binding 5).
   light_count: u32,
   _pad: [u32; 3],
+  /// Positive view-space depth of each cascade's far bound.
+  cascade_splits: [f32; 4],
+  /// World → light clip space per cascade of the CSM directional.
+  dir_shadow_mat: [[[f32; 4]; 4]; 4],
+  /// World → light clip space per shadowed spot light.
+  spot_shadow_mat: [[[f32; 4]; 4]; SPOT_SHADOW_COUNT],
+  /// x/y/z = 1/shadow map resolution (dir/spot/point), w = shadow near.
+  shadow_texel: [f32; 4],
 }
 
 #[repr(C)]
@@ -133,6 +146,13 @@ struct Engine {
   scene: Scene,
   /// Offscreen linear HDR target; the composite pass tone maps it.
   scene_target: Option<RenderTarget>,
+  /// Shadow atlases plus their sampled array views.  `None` only before
+  /// initialization; afterwards always present (dummies when shadows are off).
+  shadow_targets: Option<ShadowTargets>,
+  shadow_sampler: Option<Sampler>,
+  /// True when the atlases sit in `DEPTH_ATTACHMENT` layout; the frame loop
+  /// toggles them to/from `DEPTH_READ_ONLY` with explicit barriers.
+  shadow_in_attachment_layout: bool,
   global_sets: Vec<DescriptorSet>,
   /// One uniform buffer per frame in flight: frame N's command buffer reads
   /// slot N while frame N+1 is still being recorded, so the CPU never
@@ -194,6 +214,82 @@ struct ShadowConfig {
   cascade_fractions: Vec<f32>,
 }
 
+/// One light selected for shadow rendering, with the data the matrix
+/// builders need.
+#[derive(Clone, Copy)]
+struct ShadowLight {
+  /// World position (point/spot; unused for directional).
+  position: Vec3,
+  /// The direction the light shines toward.
+  direction: Vec3,
+  /// Point shadow far plane in world units (auto-derived from range).
+  far: f32,
+  /// Spot outer cone half-angle in degrees (spots only).
+  outer_degrees: f32,
+}
+
+/// Which lights currently own shadow slots this frame.
+#[derive(Default)]
+struct ShadowSlots {
+  directional: Option<ShadowLight>,
+  points: [Option<ShadowLight>; POINT_SHADOW_COUNT],
+  spots: [Option<ShadowLight>; SPOT_SHADOW_COUNT],
+}
+
+/// The three shadow atlases and the array views the scene pass samples them
+/// through.  Point faces live in `point`'s layers (`slot * 6 + face`).
+struct ShadowTargets {
+  dir: ShadowTarget,
+  point: ShadowTarget,
+  spot: ShadowTarget,
+  dir_view: ImageView,
+  point_view: ImageView,
+  spot_view: ImageView,
+}
+
+/// Push constants of the shadow pipeline (mirrors `ShadowPush` in
+/// `shadow_vert.slang`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ShadowPush {
+  /// Light-space view-projection, multiplied by the object's model matrix.
+  light_vp: [[f32; 4]; 4],
+  /// Reserved for per-face/cascade metadata.
+  flags: [f32; 4],
+}
+
+/// Capability limits only — every other shadow parameter is scene-driven.
+const CASCADE_COUNT: usize = 4;
+const POINT_SHADOW_COUNT: usize = 2;
+const SPOT_SHADOW_COUNT: usize = 2;
+/// Render distance of a point-light shadow projection when neither the
+/// light's `shadow_far` nor its `range` gives one.
+const POINT_SHADOW_DEFAULT_FAR: f32 = 20.0;
+
+/// Cube-face basis for point-light shadows, mirroring `FACE_*` in
+/// `common.slang`.  Face i of a shadowed point light renders layers
+/// `slot * 6 + i` of the point atlas through a right-handed look-at view
+/// built from these axes; the fragment shader maps directions back with the
+/// same tables.
+const FACE_FORWARDS: [Vec3; 6] = [
+  Vec3::new(1.0, 0.0, 0.0),
+  Vec3::new(-1.0, 0.0, 0.0),
+  Vec3::new(0.0, 1.0, 0.0),
+  Vec3::new(0.0, -1.0, 0.0),
+  Vec3::new(0.0, 0.0, 1.0),
+  Vec3::new(0.0, 0.0, -1.0),
+];
+// Face right axes are derived by `look_at` from `cross(forward, up)`; the
+// shader's `FACE_RIGHTS` table mirrors exactly that derivation.
+const FACE_UPS: [Vec3; 6] = [
+  Vec3::new(0.0, -1.0, 0.0),
+  Vec3::new(0.0, -1.0, 0.0),
+  Vec3::new(0.0, 0.0, 1.0),
+  Vec3::new(0.0, 0.0, -1.0),
+  Vec3::new(0.0, -1.0, 0.0),
+  Vec3::new(0.0, -1.0, 0.0),
+];
+
 impl Engine {
   fn new() -> Self {
     Self {
@@ -230,6 +326,9 @@ impl Engine {
         near: 0.05,
         cascade_fractions: vec![0.05, 0.2, 0.55, 1.0],
       },
+      shadow_targets: None,
+      shadow_sampler: None,
+      shadow_in_attachment_layout: true,
       physics: None,
       physics_bodies: Vec::new(),
       camera_fov: 45.0,
@@ -259,40 +358,61 @@ impl Engine {
     }
   }
 
-  /// Pack every scene light into the per-frame storage buffer.
+  /// Pack every scene light into the per-frame storage buffer and hand out
+  /// shadow slots.
   ///
   /// The scene's legacy global directional (edited by the inspector) becomes
   /// light 0; every `Light` component follows in ECS order.  Spot and
-  /// directional lights aim along their node's local `-Z`.
-  fn light_uniforms(&self) -> (u32, [LightGpu; MAX_LIGHTS]) {
-    let mut lights = [LightGpu::disabled(); MAX_LIGHTS];
-    let mut count = 0usize;
+  /// directional lights aim along their node's local `-Z`.  The first
+  /// shadow-casting directional owns the CSM atlas; the first two shadowed
+  /// point and spot lights take their atlases' slots.  Slot assignment is
+  /// respected by `draw_frame`, which renders the matching shadow passes.
+  fn light_uniforms(&self) -> (u32, [LightGpu; MAX_LIGHTS], ShadowSlots) {
+    struct Entry {
+      gpu: LightGpu,
+      kind: LightKind,
+      cast_shadows: bool,
+      shadow_far: f32,
+      outer_degrees: f32,
+      position: Vec3,
+      direction: Vec3,
+    }
+
+    let mut entries: Vec<Entry> = Vec::with_capacity(MAX_LIGHTS);
 
     if self.scene.global_light_color.length_squared() > 0.0 {
       let direction = -self.scene.global_light_dir;
-      lights[count] = LightGpu {
-        // `lightDir` is where the light comes from; shine the other way.
-        position_intensity: [0.0, 0.0, 0.0, 1.0],
-        direction_type: [
-          direction.x,
-          direction.y,
-          direction.z,
-          LightGpu::TYPE_DIRECTIONAL,
-        ],
-        color_range: [
-          self.scene.global_light_color.x,
-          self.scene.global_light_color.y,
-          self.scene.global_light_color.z,
-          0.0,
-        ],
-        params: [0.0, 0.0, -1.0, 0.0],
-      };
-      count += 1;
+      entries.push(Entry {
+        gpu: LightGpu {
+          // `lightDir` is where the light comes from; shine the other way.
+          position_intensity: [0.0, 0.0, 0.0, 1.0],
+          direction_type: [
+            direction.x,
+            direction.y,
+            direction.z,
+            LightGpu::TYPE_DIRECTIONAL,
+          ],
+          color_range: [
+            self.scene.global_light_color.x,
+            self.scene.global_light_color.y,
+            self.scene.global_light_color.z,
+            0.0,
+          ],
+          params: [0.0, 0.0, -1.0, 0.0],
+        },
+        kind: LightKind::Directional,
+        // The scene sun casts shadows whenever shadows are enabled.
+        cast_shadows: true,
+        shadow_far: 0.0,
+        outer_degrees: 0.0,
+        position: Vec3::ZERO,
+        direction,
+      });
     }
 
     let mut query = self.scene.ecs.query::<(&GlobalTransform, &Light)>();
     for (global, light) in query.iter() {
-      if count >= MAX_LIGHTS {
+      if entries.len() >= MAX_LIGHTS {
         eprintln!("scene: more than {MAX_LIGHTS} lights, dropping the rest");
         break;
       }
@@ -316,16 +436,155 @@ impl Engine {
         LightKind::Directional => (0.0, 0.0, LightGpu::TYPE_DIRECTIONAL),
       };
 
-      lights[count] = LightGpu {
-        position_intensity: [position.x, position.y, position.z, light.intensity],
-        direction_type: [direction.x, direction.y, direction.z, kind],
-        color_range,
-        params: [cos_inner, cos_outer, -1.0, 0.0],
-      };
-      count += 1;
+      entries.push(Entry {
+        gpu: LightGpu {
+          position_intensity: [position.x, position.y, position.z, light.intensity],
+          direction_type: [direction.x, direction.y, direction.z, kind],
+          color_range,
+          params: [cos_inner, cos_outer, -1.0, 0.0],
+        },
+        kind: light.kind,
+        cast_shadows: light.cast_shadows,
+        shadow_far: light.shadow_far,
+        outer_degrees: light.outer_degrees,
+        position,
+        direction,
+      });
     }
 
-    (count as u32, lights)
+    let mut slots = ShadowSlots::default();
+    let mut point_slot = 0usize;
+    let mut spot_slot = 0usize;
+    let mut csm_taken = false;
+    for entry in &mut entries {
+      let has_free_slot = match entry.kind {
+        LightKind::Directional => !csm_taken,
+        LightKind::Point => point_slot < POINT_SHADOW_COUNT,
+        LightKind::Spot => spot_slot < SPOT_SHADOW_COUNT,
+      };
+      if !self.shadow_config.enabled || !entry.cast_shadows || !has_free_slot {
+        continue;
+      }
+
+      let shadow_light = ShadowLight {
+        position: entry.position,
+        direction: entry.direction,
+        far: 0.0,
+        outer_degrees: entry.outer_degrees,
+      };
+      match entry.kind {
+        LightKind::Directional => {
+          entry.gpu.params[2] = 0.0;
+          slots.directional = Some(shadow_light);
+          csm_taken = true;
+        }
+        LightKind::Point => {
+          // Scene-authored far plane, falling back to the light's range and
+          // finally the engine default.
+          let far = if entry.shadow_far > 0.0 {
+            entry.shadow_far
+          } else {
+            entry.gpu.color_range[3]
+          };
+          let far = if far > 0.0 { far } else { POINT_SHADOW_DEFAULT_FAR };
+          entry.gpu.params[2] = point_slot as f32;
+          entry.gpu.params[3] = far;
+          slots.points[point_slot] = Some(ShadowLight { far, ..shadow_light });
+          point_slot += 1;
+        }
+        LightKind::Spot => {
+          entry.gpu.params[2] = spot_slot as f32;
+          slots.spots[spot_slot] = Some(shadow_light);
+          spot_slot += 1;
+        }
+      }
+    }
+
+    let mut lights = [LightGpu::disabled(); MAX_LIGHTS];
+    for (index, entry) in entries.iter().enumerate() {
+      lights[index] = entry.gpu;
+    }
+    (entries.len() as u32, lights, slots)
+  }
+
+  /// Create the three shadow atlases from the scene's `ShadowConfig`.
+  ///
+  /// Created after the scene load because every parameter here is authored by
+  /// the scene.  When shadows are disabled, tiny one-layer dummies keep the
+  /// descriptor bindings valid without ever being sampled.
+  fn create_shadow_targets(&mut self, context: &Context) {
+    let gpu = context.gpu_arc();
+    let config = &self.shadow_config;
+
+    let dir_layers = if config.enabled { CASCADE_COUNT as u32 } else { 1 };
+    let point_layers = if config.enabled {
+      (POINT_SHADOW_COUNT * 6) as u32
+    } else {
+      1
+    };
+    let spot_layers = if config.enabled { SPOT_SHADOW_COUNT as u32 } else { 1 };
+    let dir_res = if config.enabled { config.dir_resolution } else { 4 };
+    let spot_res = if config.enabled { config.spot_resolution } else { 4 };
+    let point_res = if config.enabled { config.point_resolution } else { 4 };
+
+    let format = vk::Format::D32_SFLOAT;
+    let dir = ShadowTarget::new(&gpu, dir_res, dir_res, dir_layers, format, false)
+      .expect("failed to create the directional shadow atlas");
+    let point = ShadowTarget::new(&gpu, point_res, point_res, point_layers, format, false)
+      .expect("failed to create the point shadow atlas");
+    let spot = ShadowTarget::new(&gpu, spot_res, spot_res, spot_layers, format, false)
+      .expect("failed to create the spot shadow atlas");
+
+    let dir_view = dir
+      .sampled_view()
+      .expect("failed to create the directional shadow view");
+    let point_view = point
+      .sampled_view()
+      .expect("failed to create the point shadow view");
+    let spot_view = spot
+      .sampled_view()
+      .expect("failed to create the spot shadow view");
+
+    eprintln!(
+      "shadows: {} (dir {}x{}x{}, point {}x{}x{}, spot {}x{}x{})",
+      if config.enabled { "on" } else { "off" },
+      dir_res, dir_res, dir_layers, point_res, point_res, point_layers,
+      spot_res, spot_res, spot_layers,
+    );
+
+    self.shadow_targets = Some(ShadowTargets {
+      dir,
+      point,
+      spot,
+      dir_view,
+      point_view,
+      spot_view,
+    });
+    self.shadow_sampler = Some(
+      gpu
+        .create_sampler(&SamplerDesc {
+          mag_filter: vk::Filter::NEAREST,
+          min_filter: vk::Filter::NEAREST,
+          address_mode: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+          anisotropy_enable: false,
+          max_anisotropy: 1.0,
+          max_lod: 0.0,
+        })
+        .expect("failed to create the shadow sampler"),
+    );
+    // Targets start in DEPTH_ATTACHMENT layout (one-time creation transition).
+    self.shadow_in_attachment_layout = true;
+  }
+
+  /// Bind the shadow atlases (and always-present dummies) into set 0.
+  fn write_shadow_descriptors(&self) {
+    let targets = self.shadow_targets.as_ref().expect("shadow targets");
+    let sampler = self.shadow_sampler.as_ref().expect("shadow sampler");
+    for set in &self.global_sets {
+      set.write_image(6, &targets.dir_view, sampler);
+      set.write_image(7, &targets.point_view, sampler);
+      set.write_image(9, &targets.spot_view, sampler);
+    }
   }
 
   fn initialize(&mut self, event_loop: &ActiveEventLoop) {
@@ -417,17 +676,6 @@ impl Engine {
       })
       .expect("failed to create the composite sampler");
 
-    self.pipelines = Some(
-      ShaderRegistry::new(
-        &context,
-        scene_target.render_pass(),
-        self.global_layout.as_ref().unwrap(),
-        self.material_layout.as_ref().unwrap(),
-        &composite_layout,
-      )
-      .expect("failed to create pipelines"),
-    );
-
     match std::env::var("CONCORDIA_SCENE") {
       Ok(path) if !path.is_empty() => {
         let path = basis::asset(&path);
@@ -438,6 +686,25 @@ impl Engine {
       }
       _ => self.setup_scene().expect("failed to build the scene"),
     }
+
+    // Shadow atlases come after the scene load: their resolutions, split
+    // fractions and near plane are authored by the scene, not engine
+    // constants.  Scenes without shadows get tiny dummy targets so bindings
+    // 6-9 always reference valid images.
+    self.create_shadow_targets(&context);
+
+    self.pipelines = Some(
+      ShaderRegistry::new(
+        &context,
+        scene_target.render_pass(),
+        self.shadow_targets.as_ref().unwrap().dir.render_pass(),
+        self.global_layout.as_ref().unwrap(),
+        self.material_layout.as_ref().unwrap(),
+        &composite_layout,
+      )
+      .expect("failed to create pipelines"),
+    );
+    self.write_shadow_descriptors();
 
     let overlay = Overlay::new(&context, &window).expect("failed to create overlay");
 
@@ -495,6 +762,24 @@ impl Engine {
         vk::DescriptorType::STORAGE_BUFFER,
         vk::ShaderStageFlags::FRAGMENT,
       ),
+      // Shadow atlases: 6 directional cascades atlas, 7 point faces atlas,
+      // 9 spot atlas (8 reserved for future use).  Always bound; only ever
+      // sampled by lights that were assigned a shadow slot.
+      DescriptorBinding::new(
+        6,
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        vk::ShaderStageFlags::FRAGMENT,
+      ),
+      DescriptorBinding::new(
+        7,
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        vk::ShaderStageFlags::FRAGMENT,
+      ),
+      DescriptorBinding::new(
+        9,
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        vk::ShaderStageFlags::FRAGMENT,
+      ),
     ];
     self.global_layout = Some(DescriptorSetLayout::new(gpu.clone(), &global_bindings)?);
 
@@ -540,11 +825,9 @@ impl Engine {
     }
     self.environment = environment;
 
-    let (light_count, light_array) = self.light_uniforms();
+    let (light_count, light_array, _shadow_slots) = self.light_uniforms();
     let uniforms = GlobalUniforms {
-      light_dir: [0.0; 4],
       view_pos: [0.0; 4],
-      light_color: [0.0; 4],
       view: Mat4::IDENTITY.to_cols_array_2d(),
       proj: Mat4::IDENTITY.to_cols_array_2d(),
       exposure: 1.0,
@@ -554,6 +837,10 @@ impl Engine {
       irradiance_sh: self.irradiance_sh_uniforms(),
       light_count,
       _pad: [0; 3],
+      cascade_splits: [1.0; CASCADE_COUNT],
+      dir_shadow_mat: [Mat4::IDENTITY.to_cols_array_2d(); CASCADE_COUNT],
+      spot_shadow_mat: [Mat4::IDENTITY.to_cols_array_2d(); SPOT_SHADOW_COUNT],
+      shadow_texel: [0.0; 4],
     };
 
     // Each frame in flight owns its own uniform buffer and descriptor set.
@@ -611,6 +898,10 @@ impl Engine {
   }
 
   fn setup_scene(&mut self) -> Result<()> {
+    // The built-in demo is itself a scene: its global directional sun uses
+    // the CSM atlas with the standard cascade splits.
+    self.shadow_config.enabled = true;
+
     let cube = {
       let assets = self.assets.as_mut().unwrap();
       assets.load_mesh("procedural-cube", &MeshData::cube())?
@@ -1330,13 +1621,40 @@ impl Engine {
       self.input.set_capture(window, capture);
     }
 
-    let (light_count, light_array) = self.light_uniforms();
+    let (light_count, light_array, shadow_slots) = self.light_uniforms();
+    let camera = &self.camera;
+    let splits = cascade_splits(
+      &self.shadow_config.cascade_fractions,
+      camera.near(),
+      camera.far(),
+    );
+
+    // World → light clip space, all GL-convention (z_ndc in [-1, 1]) to match
+    // the fragment shader's analytic depth reconstruction.  Unused slots keep
+    // identity matrices; their lights carry `params.z < 0` and never sample.
+    let far_margin = camera.far() * 0.5;
+    let mut dir_shadow_mat = [Mat4::IDENTITY; CASCADE_COUNT];
+    if let Some(dir_light) = shadow_slots.directional {
+      dir_shadow_mat = cascade_shadow_matrices(
+        camera.view(),
+        camera.projection(),
+        dir_light.direction,
+        &self.shadow_config.cascade_fractions,
+        far_margin,
+      );
+    }
+    let mut spot_shadow_mat = [Mat4::IDENTITY; SPOT_SHADOW_COUNT];
+    for (slot, light) in shadow_slots.spots.iter().enumerate() {
+      if let Some(light) = light {
+        let far = if light.far > 0.0 { light.far } else { POINT_SHADOW_DEFAULT_FAR };
+        spot_shadow_mat[slot] = spot_shadow_matrix(light, self.shadow_config.near, far);
+      }
+    }
+
     let uniforms = GlobalUniforms {
-      light_dir: [0.0; 4],
-      view_pos: self.camera.position().extend(1.0).to_array(),
-      light_color: [0.0; 4],
-      view: self.camera.view().to_cols_array_2d(),
-      proj: self.camera.projection().to_cols_array_2d(),
+      view_pos: camera.position().extend(1.0).to_array(),
+      view: camera.view().to_cols_array_2d(),
+      proj: camera.projection().to_cols_array_2d(),
       exposure: self.exposure,
       gamma: 2.2,
       output_mode: if context.hdr() { 1.0 } else { 0.0 },
@@ -1344,6 +1662,15 @@ impl Engine {
       irradiance_sh: self.irradiance_sh_uniforms(),
       light_count,
       _pad: [0; 3],
+      cascade_splits: splits,
+      dir_shadow_mat: dir_shadow_mat.map(|m| m.to_cols_array_2d()),
+      spot_shadow_mat: spot_shadow_mat.map(|m| m.to_cols_array_2d()),
+      shadow_texel: [
+        1.0 / self.shadow_config.dir_resolution.max(1) as f32,
+        1.0 / self.shadow_config.spot_resolution.max(1) as f32,
+        1.0 / self.shadow_config.point_resolution.max(1) as f32,
+        self.shadow_config.near,
+      ],
     };
     self
       .global_ubos[frame]
@@ -1358,10 +1685,72 @@ impl Engine {
     command_buffer.reset()?;
     command_buffer.begin(true)?;
 
-    // 1. UI into its own sRGB target.
+    // 1. Shadow passes.  The atlases were left in DEPTH_READ_ONLY by the
+    //    previous frame's scene pass (or are freshly created in
+    //    DEPTH_ATTACHMENT); toggle them into attachment layout, render every
+    //    slot, then flip back to read-only for the scene pass's sampling.
+    if let Some(targets) = self.shadow_targets.as_ref() {
+      if !self.shadow_in_attachment_layout {
+        command_buffer.image_barrier(
+          targets.dir.image(),
+          vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
+          vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+          targets.dir.layer_count(),
+          vk::PipelineStageFlags::FRAGMENT_SHADER,
+          vk::AccessFlags::SHADER_READ,
+          vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+          vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        );
+        command_buffer.image_barrier(
+          targets.point.image(),
+          vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
+          vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+          targets.point.layer_count(),
+          vk::PipelineStageFlags::FRAGMENT_SHADER,
+          vk::AccessFlags::SHADER_READ,
+          vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+          vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        );
+        command_buffer.image_barrier(
+          targets.spot.image(),
+          vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
+          vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+          targets.spot.layer_count(),
+          vk::PipelineStageFlags::FRAGMENT_SHADER,
+          vk::AccessFlags::SHADER_READ,
+          vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+          vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        );
+        self.shadow_in_attachment_layout = true;
+      }
+
+      if self.shadow_config.enabled {
+        self.record_shadow_passes(command_buffer, &shadow_slots, &splits)?;
+      }
+
+      for targets in [&targets.dir, &targets.point, &targets.spot] {
+        command_buffer.image_barrier(
+          targets.image(),
+          vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+          vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
+          targets.layer_count(),
+          vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+          vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
+          vk::PipelineStageFlags::FRAGMENT_SHADER,
+          vk::AccessFlags::SHADER_READ,
+        );
+      }
+      self.shadow_in_attachment_layout = false;
+    }
+
+    // 2. UI into its own sRGB target.
     self.overlay.as_mut().unwrap().record_ui(command_buffer)?;
 
-    // 2. Scene into linear HDR.
+    // 3. Scene into linear HDR.
     let target = self.scene_target.as_ref().expect("missing scene target");
     let scene_extent = target.extent();
     command_buffer.begin_render_pass(
@@ -1559,6 +1948,155 @@ impl Engine {
     }
   }
 
+  /// Opaque, non-skybox renderables for the shadow passes: mesh plus the
+  /// model matrix it will be drawn with this frame.
+  fn shadow_renderables(&self) -> Vec<(Rc<MeshAsset>, Mat4)> {
+    let mut renderables = Vec::new();
+    for (global, _renderable, link) in self
+      .scene
+      .ecs
+      .query::<(&GlobalTransform, &Renderable, &NodeLink)>()
+      .iter()
+    {
+      if !self.scene.is_visible(link.0) {
+        continue;
+      }
+      let Some(node) = self.scene.entity(link.0) else {
+        continue;
+      };
+      let Some(mesh) = node.mesh.as_ref() else {
+        continue;
+      };
+      let Some(material) = node.material.as_ref() else {
+        continue;
+      };
+      let material = material.borrow();
+      if material.shader_name == "skybox" || material.is_transparent() {
+        continue;
+      }
+      renderables.push((mesh.clone(), global.0));
+    }
+    renderables
+  }
+
+  /// Render every assigned shadow slot: the directional CSM (one layer per
+  /// cascade), six face layers per point slot and one layer per spot slot.
+  fn record_shadow_passes(
+    &self,
+    command_buffer: &CommandBuffer,
+    slots: &ShadowSlots,
+    splits: &[f32; CASCADE_COUNT],
+  ) -> Result<()> {
+    let Some(targets) = self.shadow_targets.as_ref() else {
+      return Ok(());
+    };
+    let pipeline = self.pipelines.as_ref().expect("pipelines").shadow();
+    let renderables = self.shadow_renderables();
+    let near = self.shadow_config.near;
+
+    // Directional: one cascade per atlas layer, matrices match the splits the
+    // fragment shader selects by.
+    if let Some(dir_light) = slots.directional {
+      let far_margin = self.camera.far() * 0.5;
+      let matrices = cascade_shadow_matrices(
+        self.camera.view(),
+        self.camera.projection(),
+        dir_light.direction,
+        &self.shadow_config.cascade_fractions,
+        far_margin,
+      );
+      // Guard against a scene configuring more cascades than the atlas has
+      // layers; extra matrices stay identity and sample nothing.
+      let layers = CASCADE_COUNT.min(splits.len());
+      for cascade in 0..layers {
+        self.record_shadow_layer(
+          command_buffer,
+          pipeline,
+          &targets.dir,
+          cascade as u32,
+          matrices[cascade],
+          &renderables,
+        )?;
+      }
+    }
+
+    // Point: six 90-degree faces per slot, layers `slot * 6 + face`.
+    for (slot, light) in slots.points.iter().enumerate() {
+      let Some(light) = light else { continue };
+      for (face, matrix) in point_shadow_matrices(light, near).iter().enumerate() {
+        self.record_shadow_layer(
+          command_buffer,
+          pipeline,
+          &targets.point,
+          (slot * 6 + face) as u32,
+          *matrix,
+          &renderables,
+        )?;
+      }
+    }
+
+    // Spot: one layer per slot.
+    for (slot, light) in slots.spots.iter().enumerate() {
+      let Some(light) = light else { continue };
+      let far = if light.far > 0.0 { light.far } else { POINT_SHADOW_DEFAULT_FAR };
+      let matrix = spot_shadow_matrix(light, near, far);
+      self.record_shadow_layer(
+        command_buffer,
+        pipeline,
+        &targets.spot,
+        slot as u32,
+        matrix,
+        &renderables,
+      )?;
+    }
+
+    Ok(())
+  }
+
+  /// One shadow render pass: clear the layer to 1.0, then draw every opaque
+  /// renderable under `lightVP * model`.
+  fn record_shadow_layer(
+    &self,
+    command_buffer: &CommandBuffer,
+    pipeline: &Pipeline,
+    target: &ShadowTarget,
+    layer: u32,
+    light_vp: Mat4,
+    renderables: &[(Rc<MeshAsset>, Mat4)],
+  ) -> Result<()> {
+    let Some(framebuffer) = target.framebuffer(layer) else {
+      return Ok(());
+    };
+    let extent = target.extent();
+    command_buffer.begin_render_pass_depth(target.render_pass(), framebuffer, extent, 1.0);
+    command_buffer.set_viewport(extent);
+    command_buffer.set_scissor(extent);
+    command_buffer.bind_pipeline(pipeline);
+
+    for (mesh, model) in renderables {
+      let push = ShadowPush {
+        light_vp: (light_vp * *model).to_cols_array_2d(),
+        flags: [0.0; 4],
+      };
+      command_buffer.push_constants(
+        pipeline,
+        vk::ShaderStageFlags::VERTEX,
+        0,
+        bytemuck::bytes_of(&push),
+      );
+      command_buffer.bind_vertex_buffer(&mesh.vertex_buffer);
+      if let Some(index_buffer) = &mesh.index_buffer {
+        command_buffer.bind_index_buffer(index_buffer);
+        command_buffer.draw_indexed(mesh.index_count);
+      } else {
+        command_buffer.draw(mesh.vertex_count);
+      }
+    }
+
+    command_buffer.end_render_pass();
+    Ok(())
+  }
+
   fn on_window_event(&mut self, event: &WindowEvent, event_loop: &ActiveEventLoop) {
     let consumed = match (self.overlay.as_mut(), self.window.as_ref()) {
       (Some(overlay), Some(window)) => overlay.on_window_event(window, event),
@@ -1684,6 +2222,130 @@ fn load_texture(
     return Ok(None);
   };
   Ok(Some(assets.load_texture(basis::asset(path), srgb)?))
+}
+
+/// Cascade far bounds in positive view depth: linear in the camera's
+/// `[near, far]` range at the scene's authored fractions.
+fn cascade_splits(fractions: &[f32], near: f32, far: f32) -> [f32; CASCADE_COUNT] {
+  let mut splits = [far; CASCADE_COUNT];
+  for (split, cascade) in splits.iter_mut().zip(fractions) {
+    *split = near + cascade.clamp(0.0, 1.0) * (far - near);
+  }
+  splits
+}
+
+/// Build the CSM matrices for the shadow-casting directional light.
+///
+/// Each cascade's frustum band is unprojected from the main camera
+/// (`view * proj` inverse), fitted with a `look_at_rh` + GL ortho projection
+/// along the light direction, and written to the atlas layer with the same
+/// index the fragment shader selects by view depth.  GL-style depth
+/// convention (z_ndc in [-1, 1]) throughout, no Y-flip — the fragment shader
+/// reconstructs depth from the same matrices.
+fn cascade_shadow_matrices(
+  view: Mat4,
+  proj: Mat4,
+  direction: Vec3,
+  fractions: &[f32],
+  far_margin: f32,
+) -> [Mat4; CASCADE_COUNT] {
+  let inv_view_proj = (view * proj).inverse();
+  let corner_ndc = [
+    [-1.0, -1.0, -1.0],
+    [1.0, -1.0, -1.0],
+    [-1.0, 1.0, -1.0],
+    [1.0, 1.0, -1.0],
+    [-1.0, -1.0, 1.0],
+    [1.0, -1.0, 1.0],
+    [-1.0, 1.0, 1.0],
+    [1.0, 1.0, 1.0],
+  ];
+  let corners: [Vec3; 8] = corner_ndc.map(|corner| {
+    let clip = inv_view_proj * Vec4::new(corner[0], corner[1], corner[2], 1.0);
+    clip.truncate() / clip.w
+  });
+
+  let up = if direction.dot(Vec3::Y).abs() > 0.99 {
+    Vec3::Z
+  } else {
+    Vec3::Y
+  };
+
+  let mut matrices = [Mat4::IDENTITY; CASCADE_COUNT];
+  for (cascade, matrix) in matrices.iter_mut().enumerate() {
+    let fraction = fractions.get(cascade).copied().unwrap_or(1.0);
+    // Band: the near-plane corners pushed out to the split, the far-plane
+    // corners unchanged (GL NDC: z = -1 near, +1 far).
+    let mut band = [Vec3::ZERO; 8];
+    for index in 0..4 {
+      band[index] = corners[index].lerp(corners[index + 4], fraction);
+      band[index + 4] = corners[index + 4];
+    }
+
+    let center = band.iter().fold(Vec3::ZERO, |sum, point| sum + *point) / 8.0;
+    let light_view = gl_view::look_at_mat4(center - direction * 50.0, center, up);
+
+    let mut min = Vec3::splat(f32::MAX);
+    let mut max = Vec3::splat(f32::MIN);
+    for point in band {
+      let view_pos = light_view * point.extend(1.0);
+      min = min.min(view_pos.truncate());
+      max = max.max(view_pos.truncate());
+    }
+
+    // Light view space is right-handed: visible points have negative z.
+    let near = 0.1;
+    let far = (-min.z + far_margin).max(near + 1.0);
+    let light_proj = gl_proj::opengl::orthographic(
+      min.x - 1.0,
+      max.x + 1.0,
+      min.y - 1.0,
+      max.y + 1.0,
+      near,
+      far,
+    );
+    *matrix = light_proj * light_view;
+  }
+  matrices
+}
+
+/// World → light clip space for one shadowed spot light: perspective at
+/// twice the outer cone angle, GL-style depth.
+fn spot_shadow_matrix(light: &ShadowLight, near: f32, far: f32) -> Mat4 {
+  let fov = light.outer_degrees.to_radians() * 2.0;
+  let view = gl_view::look_at_mat4(
+    light.position,
+    light.position + light.direction,
+    spot_up(light.direction),
+  );
+  gl_proj::opengl::perspective(fov, 1.0, near, far) * view
+}
+
+/// The six face view-projections of a point-light shadow slot.  Face i uses
+/// the shared `FACE_*` basis, so the fragment shader's manual uv mapping
+/// matches the rasterised face exactly.
+fn point_shadow_matrices(light: &ShadowLight, near: f32) -> [Mat4; 6] {
+  let far = light.far.max(near + 0.1);
+  let proj = gl_proj::opengl::perspective(std::f32::consts::FRAC_PI_2, 1.0, near, far);
+  let mut matrices = [Mat4::IDENTITY; 6];
+  for (face, matrix) in matrices.iter_mut().enumerate() {
+    let view = gl_view::look_at_mat4(
+      light.position,
+      light.position + FACE_FORWARDS[face],
+      FACE_UPS[face],
+    );
+    *matrix = proj * view;
+  }
+  matrices
+}
+
+/// An up vector that is never parallel to `direction`.
+fn spot_up(direction: Vec3) -> Vec3 {
+  if direction.dot(Vec3::Y).abs() > 0.99 {
+    Vec3::Z
+  } else {
+    Vec3::Y
+  }
 }
 
 /// Resolve a mesh component's `primitive` to a loaded mesh.

@@ -21,6 +21,18 @@ public struct GlobalUBO {
   /// Valid entries in the light storage buffer (binding 5).
   public uint lightCount;
   public uint3 pad_;
+  /// Positive view-space depth of each CSM cascade's far bound.  A fragment
+  /// beyond the last split samples the final cascade.
+  public float4 cascadeSplits;
+  /// World → light clip space for the shadow-casting directional light, one
+  /// matrix per cascade layer.
+  public float4x4 dirShadowMat[CASCADE_COUNT];
+  /// World → light clip space for spot shadows, indexed by `params.z`.
+  public float4x4 spotShadowMat[SPOT_SHADOW_COUNT];
+  /// x = 1/directional atlas size, y = 1/spot map size, z = 1/point map size,
+  /// w = shadow camera near plane.  All authored by the scene; nothing about
+  /// the shadow setup is hard-coded here.
+  public float4 shadowTexel;
 };
 
 /// One entry of the light storage buffer.  Mirrors `LightGpu` in `nucleus`.
@@ -32,13 +44,53 @@ public struct GpuLight {
   public float4 directionType;
   /// rgb = colour, a = distance cutoff (0 = none).
   public float4 colorRange;
-  /// x = cos(inner cone), y = cos(outer cone), z = shadow index (-1 none).
+  /// x = cos(inner cone), y = cos(outer cone), z = shadow slot (>= 0 uses
+  /// the shadow atlas of this light's kind, < 0 no shadows), w = point-light
+  /// shadow far plane in world units.
   public float4 params;
 };
 
 public static const uint LIGHT_KIND_DIRECTIONAL = 0;
 public static const uint LIGHT_KIND_POINT = 1;
 public static const uint LIGHT_KIND_SPOT = 2;
+
+public static const uint CASCADE_COUNT = 4;
+public static const uint POINT_SHADOW_COUNT = 2;
+public static const uint SPOT_SHADOW_COUNT = 2;
+
+// Shadow resolutions, cascade splits and the shadow near plane are NOT
+// constants: they are authored by the scene (`.cscn` environment block) and
+// arrive through `ubo.shadowTexel` / `ubo.cascadeSplits`.  These counts are
+// capability limits only (atlas layer counts), fixed at pipeline creation.
+
+/// Cube-face basis for point-light shadows.  Layer = slot * 6 + face.  The
+/// right/up axes are exactly the ones `look_at_rh` builds from the matching
+/// CPU-side `FACE_UPS` table, so the manual `uv` mapping matches what was
+/// rasterised into each face without relying on hardware cube conventions.
+public static const float3 FACE_FORWARDS[6] = {
+  float3( 1.0,  0.0,  0.0),
+  float3(-1.0,  0.0,  0.0),
+  float3( 0.0,  1.0,  0.0),
+  float3( 0.0, -1.0,  0.0),
+  float3( 0.0,  0.0,  1.0),
+  float3( 0.0,  0.0, -1.0),
+};
+public static const float3 FACE_RIGHTS[6] = {
+  float3( 0.0,  0.0, -1.0),
+  float3( 0.0,  0.0,  1.0),
+  float3( 1.0,  0.0,  0.0),
+  float3( 1.0,  0.0,  0.0),
+  float3( 1.0,  0.0,  0.0),
+  float3(-1.0,  0.0,  0.0),
+};
+public static const float3 FACE_UPS[6] = {
+  float3( 0.0, -1.0,  0.0),
+  float3( 0.0, -1.0,  0.0),
+  float3( 0.0,  0.0,  1.0),
+  float3( 0.0,  0.0, -1.0),
+  float3( 0.0, -1.0,  0.0),
+  float3( 0.0, -1.0,  0.0),
+};
 
 public struct PushConstants {
   public float4x4 model;

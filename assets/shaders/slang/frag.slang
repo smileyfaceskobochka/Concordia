@@ -27,6 +27,21 @@ Sampler2D<float4> brdfLUT;
 [[vk::binding(5, 0)]]
 StructuredBuffer<GpuLight> lights;
 
+// Shadow atlases.  All are depth images rendered with GL-convention
+// projections (z_ndc in [-1, 1], window depth = 0.5*z_ndc + 0.5), so the
+// fragment stage reconstructs the same depth analytically and PCF-compares.
+// The point-light atlas stores the six faces of each light in consecutive
+// array layers (slot*6 + face) and is sampled with a manual face mapping —
+// never as a hardware cube, avoiding the GL/Vulkan cube convention mismatch.
+[[vk::binding(6, 0)]]
+Sampler2DArray<float> dirShadowMap;
+
+[[vk::binding(7, 0)]]
+Sampler2DArray<float> pointShadowMap;
+
+[[vk::binding(9, 0)]]
+Sampler2DArray<float> spotShadowMap;
+
 [[vk::binding(0, 1)]]
 Sampler2D<float4> albedoMap;
 
@@ -122,6 +137,115 @@ float3 shadeCoat(
   float f = 0.04 + (1.0 - 0.04) * pow(1.0 - max(dot(H, V), 0.0), 5.0);
   return (ndf * g * f / max(4.0 * NdotV * NdotL, 1e-4)) *
          radiance * NdotL * clearcoat;
+}
+
+// ---------------- SHADOWS ----------------
+//
+// All shadow atlases are depth images rendered with GL-convention projections
+// (z_ndc in [-1, 1], window depth = 0.5 * z_ndc + 0.5); this stage reconstructs
+// the same depth analytically and PCF-compares it against the stored depth.
+// No comparison samplers: the compare is manual, so the GL/Vulkan cube
+// convention mismatch never enters the picture.
+
+// 3x3 PCF over an array layer.
+float pcf(
+    Sampler2DArray<float> map, float2 uv, float layer,
+    float depthRef, float bias, float texel) {
+  float lit = 0.0;
+  [unroll]
+  for (int y = -1; y <= 1; ++y) {
+    [unroll]
+    for (int x = -1; x <= 1; ++x) {
+      float3 uvw = float3(uv + float2(float(x), float(y)) * texel, layer);
+      float stored = map.SampleLevel(uvw, 0.0);
+      lit += (depthRef - bias <= stored) ? 1.0 : 0.0;
+    }
+  }
+  return lit / 9.0;
+}
+
+// Cascaded shadow map lookup for the scene's first shadow-casting directional
+// light.  The cascade is selected by the fragment's positive view depth.
+float sampleCSMShadow(float3 fragPos, float NdotL) {
+  float4 viewPos = mul(ubo.view, float4(fragPos, 1.0));
+  float viewDepth = max(-viewPos.z, 0.0);
+
+  uint cascade = CASCADE_COUNT - 1;
+  [unroll]
+  for (uint i = 0u; i < CASCADE_COUNT - 1u; ++i) {
+    if (viewDepth <= ubo.cascadeSplits[i]) {
+      cascade = i;
+      break;
+    }
+  }
+
+  float4 lightPos = mul(ubo.dirShadowMat[cascade], float4(fragPos, 1.0));
+  float3 ndc = lightPos.xyz / lightPos.w;
+  if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) {
+    return 1.0;
+  }
+  float depthRef = 0.5 * ndc.z + 0.5;
+  float2 uv = ndc.xy * 0.5 + 0.5;
+  float bias = max(3.0 * (1.0 - NdotL), 1.0) * ubo.shadowTexel.x * 2.0 + 0.001;
+  return pcf(dirShadowMap, uv, float(cascade), depthRef, bias, ubo.shadowTexel.x);
+}
+
+// Point-light lookup over the 2D-array atlas (six layers per slot), using the
+// shared FACE_* basis tables — the same tables `nucleus` builds each face's
+// look_at view from, so the manual uv mapping matches what was rasterised.
+float samplePointShadow(
+    float3 lightPos, float3 fragPos, float shadowFar, float NdotL, uint slot) {
+  float3 delta = fragPos - lightPos;
+  float distSq = dot(delta, delta);
+  if (distSq < 1e-8) {
+    return 1.0;
+  }
+  float3 dir = delta * rsqrt(distSq);
+
+  float3 ad = abs(dir);
+  uint face;
+  if (ad.x >= ad.y && ad.x >= ad.z) {
+    face = dir.x > 0.0 ? 0u : 1u;
+  } else if (ad.y >= ad.z) {
+    face = dir.y > 0.0 ? 2u : 3u;
+  } else {
+    face = dir.z > 0.0 ? 4u : 5u;
+  }
+  float3 f = FACE_FORWARDS[face];
+  float3 r = FACE_RIGHTS[face];
+  float3 u = FACE_UPS[face];
+
+  float along = dot(delta, f);
+  if (along <= 0.0) {
+    return 1.0;
+  }
+
+  // GL-style perspective depth, reconstructed analytically from the view-space
+  // distance along the face axis.
+  float near = ubo.shadowTexel.w;
+  float far = max(shadowFar, near + 0.1);
+  float zNdc =
+      (far + near) / (far - near) - 2.0 * far * near / ((far - near) * along);
+  float depthRef = 0.5 * zNdc + 0.5;
+
+  float t = dot(dir, f);
+  float2 uv = 0.5 * float2(dot(dir, r) / t, dot(dir, u) / t) + 0.5;
+  float bias = max(3.0 * (1.0 - NdotL), 1.0) * ubo.shadowTexel.z * 2.0 + 0.001;
+  return pcf(pointShadowMap, uv, float(slot * 6u + face), depthRef, bias,
+             ubo.shadowTexel.z);
+}
+
+// Spot-light lookup: one 2D-array layer per shadowed spot light.
+float sampleSpotShadow(float3 fragPos, float NdotL, uint slot) {
+  float4 lightPos = mul(ubo.spotShadowMat[slot], float4(fragPos, 1.0));
+  float3 ndc = lightPos.xyz / lightPos.w;
+  if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) {
+    return 1.0;
+  }
+  float depthRef = 0.5 * ndc.z + 0.5;
+  float2 uv = ndc.xy * 0.5 + 0.5;
+  float bias = max(3.0 * (1.0 - NdotL), 1.0) * ubo.shadowTexel.y * 2.0 + 0.001;
+  return pcf(spotShadowMap, uv, float(slot), depthRef, bias, ubo.shadowTexel.y);
 }
 
 // ---------------- MAIN ----------------
@@ -244,6 +368,23 @@ float4 main(FSInput input) : SV_Target {
         float t = clamp((cosAngle - cosOuter) / (cosInner - cosOuter), 0.0, 1.0);
         radiance *= t * t * (3.0 - 2.0 * t);
       }
+    }
+
+    // Shadow lookup: `params.z >= 0` means the CPU assigned this light a
+    // shadow slot (directional: the CSM atlas, point/spot: their slot index).
+    if (light.params.z >= 0.0) {
+      float shadow = 1.0;
+      if (kind == LIGHT_KIND_SPOT) {
+        shadow = sampleSpotShadow(
+            input.fragPos, max(dot(N, L), 0.0), uint(light.params.z + 0.5));
+      } else if (kind == LIGHT_KIND_POINT) {
+        shadow = samplePointShadow(
+            light.positionIntensity.xyz, input.fragPos, light.params.w,
+            max(dot(N, L), 0.0), uint(light.params.z + 0.5));
+      } else {
+        shadow = sampleCSMShadow(input.fragPos, max(dot(N, L), 0.0));
+      }
+      radiance *= shadow;
     }
 
     direct += shadeDirect(

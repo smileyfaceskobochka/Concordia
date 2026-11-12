@@ -21,19 +21,43 @@ const COMPOSITE_VERT: &[u8] =
   include_bytes!("../../../assets/shaders/compiled/slang/composite_vert.spv");
 const COMPOSITE_FRAG: &[u8] =
   include_bytes!("../../../assets/shaders/compiled/slang/composite_frag.spv");
+const SHADOW_VERT: &[u8] =
+  include_bytes!("../../../assets/shaders/compiled/slang/shadow_vert.spv");
+const SHADOW_FRAG: &[u8] =
+  include_bytes!("../../../assets/shaders/compiled/slang/shadow_frag.spv");
+
+/// A position-only vertex layout for the depth-only shadow pipeline.
+pub const SHADOW_VERTEX_LAYOUT: fn() -> VertexLayout = || VertexLayout {
+  binding: vk::VertexInputBindingDescription {
+    binding: 0,
+    stride: std::mem::size_of::<[f32; 3]>() as u32,
+    input_rate: vk::VertexInputRate::VERTEX,
+  },
+  attributes: vec![vk::VertexInputAttributeDescription {
+    location: 0,
+    binding: 0,
+    format: vk::Format::R32G32B32_SFLOAT,
+    offset: 0,
+  }],
+};
 
 /// Map from material shader name to a compiled pipeline.
 pub struct ShaderRegistry {
   pipelines: HashMap<String, Pipeline>,
   composite: Pipeline,
+  /// Depth-only pipeline for every shadow pass (directional/point/spot).
+  shadow: Pipeline,
 }
 
 impl ShaderRegistry {
   /// Build the scene pipelines against `scene_render_pass` (the offscreen HDR
   /// target) and the composite pipeline against the swapchain render pass.
+  /// `shadow_render_pass` is any `ShadowTarget`'s depth-only pass; all shadow
+  /// targets build identical, compatible passes.
   pub fn new(
     context: &Context,
     scene_render_pass: vk::RenderPass,
+    shadow_render_pass: vk::RenderPass,
     global_layout: &DescriptorSetLayout,
     material_layout: &DescriptorSetLayout,
     composite_layout: &DescriptorSetLayout,
@@ -114,14 +138,41 @@ impl ShaderRegistry {
       blend: false,
     })?;
 
+    // Shadow pipeline: depth-only, no descriptor sets (light-view-projection
+    // rides in push constants), no culling so shadow casters are complete.
+    let shadow = Pipeline::new(
+      context.gpu_arc(),
+      shadow_render_pass,
+      &PipelineConfig {
+        vertex_spirv: SHADOW_VERT,
+        fragment_spirv: SHADOW_FRAG,
+        vertex_layout: &SHADOW_VERTEX_LAYOUT(),
+        descriptor_set_layouts: &[],
+        push_constant_size: std::mem::size_of::<[[f32; 4]; 5]>() as u32,
+        depth_test: true,
+        depth_write: true,
+        // Window depth grows with distance, so closer geometry wins with LESS.
+        depth_compare: vk::CompareOp::LESS,
+        cull_mode: vk::CullModeFlags::NONE,
+        blend: false,
+      },
+    )?;
+
     Ok(Self {
       pipelines,
       composite,
+      shadow,
     })
   }
 
   pub fn composite(&self) -> &Pipeline {
     &self.composite
+  }
+
+  /// The depth-only shadow pipeline, created against every `ShadowTarget`'s
+  /// render pass (they are all built identically, hence compatible).
+  pub fn shadow(&self) -> &Pipeline {
+    &self.shadow
   }
 
   pub fn get(&self, name: &str) -> Option<&Pipeline> {
@@ -145,5 +196,68 @@ pub fn variant_key(name: &str, blend: bool, double_sided: bool) -> String {
     (true, false) => format!("{name}_blend"),
     (false, true) => format!("{name}_double"),
     (true, true) => format!("{name}_blend_double"),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::collections::BTreeSet;
+
+  #[test]
+  fn variant_key_encodes_blend_and_double_sided() {
+    assert_eq!(variant_key("pbr", false, false), "pbr");
+    assert_eq!(variant_key("pbr", true, false), "pbr_blend");
+    assert_eq!(variant_key("pbr", false, true), "pbr_double");
+    assert_eq!(variant_key("pbr", true, true), "pbr_blend_double");
+    assert_eq!(variant_key("unlit", true, true), "unlit_blend_double");
+  }
+
+  #[test]
+  fn variant_key_is_deterministic_and_prefix_preserving() {
+    for name in ["pbr", "unlit", "skybox", "custom_material"] {
+      assert_eq!(variant_key(name, false, false), name);
+      for blend in [false, true] {
+        for double_sided in [false, true] {
+          let key = variant_key(name, blend, double_sided);
+          assert!(key.starts_with(name), "{key} must start with {name}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn variant_keys_match_the_registered_pipeline_names() {
+    // The registry builds exactly these keys in `ShaderRegistry::new`;
+    // the naming logic must never drift away from them.
+    let expected: BTreeSet<String> = ["pbr", "unlit"]
+      .into_iter()
+      .flat_map(|name| {
+        [
+          variant_key(name, false, false),
+          variant_key(name, true, false),
+          variant_key(name, false, true),
+          variant_key(name, true, true),
+        ]
+      })
+      .chain(["skybox".to_string()])
+      .collect();
+
+    let registered: BTreeSet<String> = [
+      "pbr",
+      "pbr_blend",
+      "pbr_double",
+      "pbr_blend_double",
+      "unlit",
+      "unlit_blend",
+      "unlit_double",
+      "unlit_blend_double",
+      "skybox",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    assert_eq!(expected, registered);
   }
 }

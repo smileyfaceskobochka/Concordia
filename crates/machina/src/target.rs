@@ -160,6 +160,196 @@ impl Drop for RenderTarget {
   }
 }
 
+/// A depth-only shadow-map target with `layers` array layers and one
+/// framebuffer per layer.
+///
+/// The image starts in `UNDEFINED` and is moved to
+/// `DEPTH_ATTACHMENT_OPTIMAL` once at creation; from then on the render pass
+/// uses `initial == final == DEPTH_ATTACHMENT_OPTIMAL` and the frame loop
+/// toggles between attachment and `DEPTH_READ_ONLY` layouts with explicit
+/// barriers (recorded in `nucleus::draw_frame`), because the sampling scene
+/// pass and the shadow passes share one command buffer per frame.
+pub struct ShadowTarget {
+  gpu: Arc<Gpu>,
+  image: Image,
+  layer_views: Vec<ImageView>,
+  render_pass: vk::RenderPass,
+  framebuffers: Vec<vk::Framebuffer>,
+  extent: vk::Extent2D,
+  format: vk::Format,
+}
+
+impl ShadowTarget {
+  /// The raw depth image, for frame-loop layout barriers.
+  pub fn image(&self) -> vk::Image {
+    self.image.raw()
+  }
+
+  pub fn new(
+    gpu: &Arc<Gpu>,
+    width: u32,
+    height: u32,
+    layers: u32,
+    format: vk::Format,
+    cube_compatible: bool,
+  ) -> Result<Self> {
+    let extent = vk::Extent2D {
+      width: width.max(1),
+      height: height.max(1),
+    };
+
+    let mut desc = ImageDesc::new(
+      extent.width,
+      extent.height,
+      format,
+      vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+    );
+    if cube_compatible {
+      desc.flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+    }
+    desc.layers = layers.max(1);
+    let image = gpu.create_image(&desc)?;
+    gpu.transition_image_layout(
+      &image,
+      vk::ImageLayout::UNDEFINED,
+      vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+      desc.layers,
+      1,
+    )?;
+
+    let render_pass = create_depth_render_pass(gpu, format)?;
+    let mut layer_views = Vec::with_capacity(desc.layers as usize);
+    let mut framebuffers = Vec::with_capacity(desc.layers as usize);
+    for layer in 0..desc.layers {
+      let view = gpu.create_image_view(&ImageViewDesc {
+        image: image.raw(),
+        view_type: vk::ImageViewType::TYPE_2D,
+        format,
+        aspect: vk::ImageAspectFlags::DEPTH,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: layer,
+        layer_count: 1,
+      })?;
+      let attachments = [view.raw()];
+      let info = vk::FramebufferCreateInfo::default()
+        .render_pass(render_pass)
+        .attachments(&attachments)
+        .width(extent.width)
+        .height(extent.height)
+        .layers(1);
+      let framebuffer = unsafe { gpu.device().create_framebuffer(&info, None) }
+        .context("failed to create shadow framebuffer")?;
+      layer_views.push(view);
+      framebuffers.push(framebuffer);
+    }
+
+    Ok(Self {
+      gpu: gpu.clone(),
+      image,
+      layer_views,
+      render_pass,
+      framebuffers,
+      extent,
+      format,
+    })
+  }
+
+  pub fn render_pass(&self) -> vk::RenderPass {
+    self.render_pass
+  }
+
+  pub fn framebuffer(&self, layer: u32) -> Option<vk::Framebuffer> {
+    self.framebuffers.get(layer as usize).copied()
+  }
+
+  pub fn layer_count(&self) -> u32 {
+    self.layer_views.len() as u32
+  }
+
+  pub fn extent(&self) -> vk::Extent2D {
+    self.extent
+  }
+
+  pub fn format(&self) -> vk::Format {
+    self.format
+  }
+
+  /// Full-image view over every layer, for array sampling (CSM / spot).
+  pub fn sampled_view(&self) -> Result<ImageView> {
+    self.gpu.create_image_view(&ImageViewDesc {
+      image: self.image.raw(),
+      view_type: vk::ImageViewType::TYPE_2D_ARRAY,
+      format: self.format,
+      aspect: vk::ImageAspectFlags::DEPTH,
+      base_mip_level: 0,
+      level_count: 1,
+      base_array_layer: 0,
+      layer_count: self.layer_views.len() as u32,
+    })
+  }
+
+  /// Cube view over the six layers starting at `base_layer`, for point-light
+  /// shadows.  The image must have been created with `CUBE_COMPATIBLE`.
+  pub fn cube_view(&self, base_layer: u32) -> Result<ImageView> {
+    self.gpu.create_image_view(&ImageViewDesc {
+      image: self.image.raw(),
+      view_type: vk::ImageViewType::CUBE,
+      format: self.format,
+      aspect: vk::ImageAspectFlags::DEPTH,
+      base_mip_level: 0,
+      level_count: 1,
+      base_array_layer: base_layer,
+      layer_count: 6,
+    })
+  }
+}
+
+impl Drop for ShadowTarget {
+  fn drop(&mut self) {
+    for framebuffer in &self.framebuffers {
+      unsafe { self.gpu.device().destroy_framebuffer(*framebuffer, None) };
+    }
+    if self.render_pass != vk::RenderPass::null() {
+      unsafe {
+        self
+          .gpu
+          .device()
+          .destroy_render_pass(self.render_pass, None)
+      };
+    }
+  }
+}
+
+/// Depth-only render pass: clear to 1.0, store for later sampling.
+fn create_depth_render_pass(gpu: &Arc<Gpu>, format: vk::Format) -> Result<vk::RenderPass> {
+  let depth = vk::AttachmentDescription::default()
+    .format(format)
+    .samples(vk::SampleCountFlags::TYPE_1)
+    .load_op(vk::AttachmentLoadOp::CLEAR)
+    .store_op(vk::AttachmentStoreOp::STORE)
+    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+    .initial_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+    .final_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
+
+  let depth_ref = vk::AttachmentReference::default()
+    .attachment(0)
+    .layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
+
+  let subpass = vk::SubpassDescription::default()
+    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+    .depth_stencil_attachment(&depth_ref);
+
+  let info = vk::RenderPassCreateInfo::default()
+    .attachments(std::slice::from_ref(&depth))
+    .subpasses(std::slice::from_ref(&subpass))
+    .dependencies(&[]);
+
+  unsafe { gpu.device().create_render_pass(&info, None) }
+    .context("failed to create shadow render pass")
+}
+
 fn create_color_attachment(
   gpu: &Arc<Gpu>,
   extent: vk::Extent2D,

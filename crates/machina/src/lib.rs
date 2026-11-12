@@ -25,7 +25,7 @@ pub use gpu::{
   TextureUploadDesc,
 };
 pub use pipeline::{Pipeline, PipelineConfig, VertexLayout};
-pub use target::RenderTarget;
+pub use target::{RenderTarget, ShadowTarget};
 
 /// Wait forever.
 pub const TIMEOUT: u64 = u64::MAX;

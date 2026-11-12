@@ -51,6 +51,14 @@ const SHADERS: &[Shader] = &[
     name: "composite_frag",
     stage: "fragment",
   },
+  Shader {
+    name: "shadow_vert",
+    stage: "vertex",
+  },
+  Shader {
+    name: "shadow_frag",
+    stage: "fragment",
+  },
 ];
 
 fn main() -> Result<(), String> {

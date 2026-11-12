@@ -100,6 +100,11 @@ pub struct Light {
   pub inner_degrees: f32,
   /// Spot outer cone half-angle in degrees (falloff to zero).
   pub outer_degrees: f32,
+  /// Whether this light renders shadow maps and receives shadow sampling.
+  pub cast_shadows: bool,
+  /// Far plane of the light's shadow projection for point lights, in world
+  /// units.  `0.0` lets the engine pick a default (20 m).
+  pub shadow_far: f32,
 }
 
 impl Light {
@@ -111,10 +116,18 @@ impl Light {
       range: 0.0,
       inner_degrees: 0.0,
       outer_degrees: 0.0,
+      cast_shadows: true,
+      shadow_far: 0.0,
     }
   }
 
-  pub fn spot(color: Vec3, intensity: f32, inner_degrees: f32, outer_degrees: f32, range: f32) -> Self {
+  pub fn spot(
+    color: Vec3,
+    intensity: f32,
+    inner_degrees: f32,
+    outer_degrees: f32,
+    range: f32,
+  ) -> Self {
     Self {
       kind: LightKind::Spot,
       color,
@@ -122,6 +135,8 @@ impl Light {
       range,
       inner_degrees,
       outer_degrees,
+      cast_shadows: true,
+      shadow_far: 0.0,
     }
   }
 
@@ -133,6 +148,8 @@ impl Light {
       range: 0.0,
       inner_degrees: 0.0,
       outer_degrees: 0.0,
+      cast_shadows: true,
+      shadow_far: 0.0,
     }
   }
 }
@@ -592,4 +609,219 @@ fn keyframe_pair(times: &[f32], time: f32, step: bool) -> (usize, usize, f32) {
     0.0
   };
   (first, second, blend)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const TOLERANCE: f32 = 1e-4;
+
+  #[test]
+  fn local_matrix_translation_column_matches_position() {
+    let mut transform = Transform::default();
+    transform.position = Vec3::new(1.0, 2.0, 3.0);
+    transform.scale = Vec3::new(2.0, 2.0, 2.0);
+    transform.rotation = Vec3::new(0.3, 0.5, 0.7);
+
+    let matrix = transform.local_matrix();
+    assert!((matrix.w_axis.x - 1.0).abs() < TOLERANCE);
+    assert!((matrix.w_axis.y - 2.0).abs() < TOLERANCE);
+    assert!((matrix.w_axis.z - 3.0).abs() < TOLERANCE);
+    assert_eq!(matrix.w_axis.w, 1.0);
+
+    // Scale reaches the basis lengths.
+    assert!((matrix.x_axis.length() - 2.0).abs() < TOLERANCE);
+  }
+
+  #[test]
+  fn rotation_quat_matches_the_euler_source_of_truth() {
+    let mut transform = Transform::default();
+
+    // Identity and a couple of known angles.
+    for (pitch, yaw, roll) in [(0.0, 0.0, 0.0), (0.3, 0.5, 0.7), (-0.4, 1.2, 2.0)] {
+      transform.rotation = Vec3::new(pitch, yaw, roll);
+      let expected = Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll);
+      let actual = transform.rotation_quat();
+      assert!(
+        (expected.dot(actual).abs() - 1.0).abs() < TOLERANCE,
+        "euler ({pitch}, {yaw}, {roll}) did not produce the expected quaternion"
+      );
+    }
+  }
+
+  #[test]
+  fn set_rotation_quat_round_trips() {
+    let mut transform = Transform::default();
+    for (yaw, pitch, roll) in [(0.5f32, 0.3, 0.2), (0.0, 1.2, 0.0), (2.0, -0.4, 1.0)] {
+      transform.set_rotation_quat(Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll));
+      let recovered = transform.rotation_quat();
+      assert!(
+        (Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll)
+          .dot(recovered)
+          .abs()
+          - 1.0)
+          .abs()
+          < TOLERANCE
+      );
+      // The euler fields keep the same (pitch, yaw, roll) convention.
+      assert!((transform.rotation.x - pitch).abs() < TOLERANCE);
+      assert!((transform.rotation.y - yaw).abs() < TOLERANCE);
+      assert!((transform.rotation.z - roll).abs() < TOLERANCE);
+    }
+  }
+
+  #[test]
+  fn lights_set_kind_and_documented_defaults() {
+    let point = Light::point(Vec3::ONE, 2.0);
+    assert_eq!(point.kind, LightKind::Point);
+    assert_eq!(point.color, Vec3::ONE);
+    assert_eq!(point.intensity, 2.0);
+    assert!(point.cast_shadows);
+    assert_eq!(point.shadow_far, 0.0);
+    assert_eq!(point.range, 0.0);
+
+    let spot = Light::spot(Vec3::new(1.0, 0.9, 0.8), 3.0, 20.0, 35.0, 15.0);
+    assert_eq!(spot.kind, LightKind::Spot);
+    assert_eq!(spot.inner_degrees, 20.0);
+    assert_eq!(spot.outer_degrees, 35.0);
+    assert_eq!(spot.range, 15.0);
+    assert!(spot.cast_shadows);
+    assert_eq!(spot.shadow_far, 0.0);
+
+    let directional = Light::directional(Vec3::ONE, 1.0);
+    assert_eq!(directional.kind, LightKind::Directional);
+    assert!(directional.cast_shadows);
+    assert_eq!(directional.shadow_far, 0.0);
+    assert_eq!(directional.range, 0.0);
+  }
+
+  #[test]
+  fn add_entity_assigns_unique_indices_and_parent_child_links() {
+    let mut scene = Scene::new();
+    let parent = scene.add_entity("parent", None);
+    let child = scene.add_entity("child", Some(parent));
+    let grandchild = scene.add_entity("grandchild", Some(child));
+
+    assert_eq!(parent, 0);
+    assert_eq!(child, 1);
+    assert_eq!(grandchild, 2);
+
+    assert_eq!(scene.entity(child).unwrap().parent, Some(parent));
+    assert_eq!(scene.entity(parent).unwrap().children, vec![child]);
+    assert!(scene.entity(grandchild).unwrap().children.is_empty());
+
+    // A bogus parent index falls back to a root entity.
+    let orphan = scene.add_entity("orphan", Some(999));
+    assert_eq!(scene.entity(orphan).unwrap().parent, None);
+    assert_eq!(scene.len(), 4);
+  }
+
+  #[test]
+  fn is_visible_respects_the_visible_flag_up_the_tree() {
+    let mut scene = Scene::new();
+    let parent = scene.add_entity("parent", None);
+    let child = scene.add_entity("child", Some(parent));
+
+    assert!(scene.is_visible(parent));
+    assert!(scene.is_visible(child));
+
+    // Hiding a parent hides its descendants.
+    scene.entity_mut(parent).unwrap().visible = false;
+    assert!(!scene.is_visible(child));
+
+    scene.entity_mut(parent).unwrap().visible = true;
+    // An invisible node itself stays hidden even with visible ancestors.
+    scene.entity_mut(child).unwrap().visible = false;
+    assert!(scene.is_visible(parent));
+    assert!(!scene.is_visible(child));
+
+    // Out-of-range indices are treated as hidden.
+    assert!(!scene.is_visible(42));
+  }
+
+  #[test]
+  fn update_propagates_world_transforms_through_the_hierarchy() {
+    let mut scene = Scene::new();
+    let parent = scene.add_entity("parent", None);
+    let child = scene.add_entity("child", Some(parent));
+
+    scene.entity_mut(parent).unwrap().transform.position = Vec3::new(1.0, 2.0, 3.0);
+    scene.entity_mut(child).unwrap().transform.position = Vec3::new(1.0, 0.0, 0.0);
+    scene.update(0.0);
+
+    let parent_global = scene.entity(parent).unwrap().global_transform;
+    assert!((parent_global.w_axis.x - 1.0).abs() < TOLERANCE);
+    assert!((parent_global.w_axis.y - 2.0).abs() < TOLERANCE);
+    assert!((parent_global.w_axis.z - 3.0).abs() < TOLERANCE);
+
+    let child_global = scene.entity(child).unwrap().global_transform;
+    assert!((child_global.w_axis.x - 2.0).abs() < TOLERANCE);
+    assert!((child_global.w_axis.y - 2.0).abs() < TOLERANCE);
+    assert!((child_global.w_axis.z - 3.0).abs() < TOLERANCE);
+  }
+
+  #[test]
+  fn animation_translation_channel_interpolates_and_clamps() {
+    let mut scene = Scene::new();
+    let node = scene.add_entity("cube", None);
+    let clip = AnimationClip {
+      name: "move".to_string(),
+      duration: 1.0,
+      channels: vec![AnimationChannel {
+        node,
+        path: AnimationPath::Translation,
+        times: vec![0.0, 1.0],
+        values: AnimationValues::Translations(vec![Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)]),
+        step: false,
+      }],
+    };
+
+    let clip_index = scene.add_animation(clip);
+    scene.play_animation(clip_index);
+    assert_eq!(scene.animation.clip, Some(clip_index));
+    assert_eq!(scene.active_animation().unwrap().name, "move");
+
+    // Non-looping so the time clamps at the clip duration.
+    scene.animation.looping = false;
+    scene.update(0.5);
+    let position = scene.entity(node).unwrap().transform.position;
+    assert!((position.x - 2.0).abs() < TOLERANCE, "midpoint lerp");
+
+    // Running past the end clamps to the last keyframe and stops playback.
+    scene.animation.playing = true;
+    scene.update(10.0);
+    let position = scene.entity(node).unwrap().transform.position;
+    assert!((position.x - 4.0).abs() < TOLERANCE, "end clamp");
+    assert!(!scene.animation.playing);
+
+    // Times at or before the first keyframe keep the first value.
+    scene.animation.playing = true;
+    scene.animation.time = 0.0;
+    scene.update(0.0);
+    let position = scene.entity(node).unwrap().transform.position;
+    assert!(position.x.abs() < TOLERANCE, "start boundary");
+  }
+
+  #[test]
+  fn step_animation_channel_holds_the_first_keyframe() {
+    let mut scene = Scene::new();
+    let node = scene.add_entity("cube", None);
+    scene.add_animation(AnimationClip {
+      name: "step".to_string(),
+      duration: 1.0,
+      channels: vec![AnimationChannel {
+        node,
+        path: AnimationPath::Translation,
+        times: vec![0.0, 1.0],
+        values: AnimationValues::Translations(vec![Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)]),
+        step: true,
+      }],
+    });
+
+    scene.play_animation(0);
+    scene.update(0.5);
+    let position = scene.entity(node).unwrap().transform.position;
+    assert!(position.x.abs() < TOLERANCE, "step keeps the first keyframe");
+  }
 }

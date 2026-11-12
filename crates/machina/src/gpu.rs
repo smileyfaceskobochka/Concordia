@@ -489,6 +489,16 @@ impl Gpu {
         vk::PipelineStageFlags::TRANSFER,
         vk::PipelineStageFlags::FRAGMENT_SHADER,
       ))
+    } else if old_layout == vk::ImageLayout::UNDEFINED
+      && new_layout == vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL
+    {
+      // One-time initialisation of shadow-map images (see `ShadowTarget`).
+      Ok((
+        vk::AccessFlags::empty(),
+        vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags::TOP_OF_PIPE,
+        vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+      ))
     } else {
       bail!("unsupported layout transition {old_layout:?} -> {new_layout:?}");
     }
@@ -509,6 +519,23 @@ impl Gpu {
     src_stage: vk::PipelineStageFlags,
     dst_stage: vk::PipelineStageFlags,
   ) {
+    // Depth-only images (shadow maps) transition with the DEPTH aspect.
+    let depth_transition = matches!(
+      old_layout,
+      vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL
+        | vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL
+        | vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    ) || matches!(
+      new_layout,
+      vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL
+        | vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL
+        | vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    );
+    let aspect = if depth_transition {
+      vk::ImageAspectFlags::DEPTH
+    } else {
+      vk::ImageAspectFlags::COLOR
+    };
     let barrier = vk::ImageMemoryBarrier::default()
       .old_layout(old_layout)
       .new_layout(new_layout)
@@ -517,7 +544,7 @@ impl Gpu {
       .image(image.raw)
       .subresource_range(
         vk::ImageSubresourceRange::default()
-          .aspect_mask(vk::ImageAspectFlags::COLOR)
+          .aspect_mask(aspect)
           .base_mip_level(0)
           .level_count(mip_levels)
           .base_array_layer(0)
