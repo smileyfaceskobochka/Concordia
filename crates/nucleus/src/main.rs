@@ -35,12 +35,49 @@ use petra::winit::{
 use physica::{BodyDesc, BodyHandle, BodyKind, Physics, Shape};
 use scaena::{
   AnimationChannel, AnimationClip, AnimationPath, AnimationValues, EcsEntity, GlobalTransform,
-  NodeLink, PointLight, Renderable, Scene,
+  Light, LightKind, NodeLink, Renderable, Scene,
 };
 use vigil::{DebugStats, Overlay};
 use vista::Camera;
 
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
+
+/// Punctual lights packed into one storage buffer per frame in flight.  A
+/// scene can author any number of lights; extra ones past the cap are dropped
+/// with a warning at build time.
+const MAX_LIGHTS: usize = 64;
+
+/// One entry of the light storage buffer (64 bytes, four float4s).  Mirrors
+/// `GpuLight` in `assets/shaders/slang/common.slang`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LightGpu {
+  /// `xyz` = world position (point/spot), `w` = intensity.
+  position_intensity: [f32; 4],
+  /// `xyz` = direction the light shines toward, `w` = kind
+  /// (0 directional, 1 point, 2 spot).
+  direction_type: [f32; 4],
+  /// `rgb` = colour, `a` = distance cutoff (0 = none).
+  color_range: [f32; 4],
+  /// `x` = cos(inner cone), `y` = cos(outer cone), `z` = shadow map index
+  /// (-1 = no shadows yet), `w` = unused.
+  params: [f32; 4],
+}
+
+impl LightGpu {
+  const TYPE_DIRECTIONAL: f32 = 0.0;
+  const TYPE_POINT: f32 = 1.0;
+  const TYPE_SPOT: f32 = 2.0;
+
+  fn disabled() -> Self {
+    Self {
+      position_intensity: [0.0; 4],
+      direction_type: [0.0; 4],
+      color_range: [0.0; 4],
+      params: [-1.0, 0.0, 0.0, 0.0],
+    }
+  }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -59,10 +96,9 @@ struct GlobalUniforms {
   ibl_scale: f32,
   /// Diffuse irradiance SH, already divided by π (see `memoria::Environment`).
   irradiance_sh: [[f32; 4]; 9],
-  /// `xyz` = world position, `w` = intensity.  Zero intensity disables it.
-  point_light_position: [f32; 4],
-  /// `rgb` = colour.
-  point_light_color: [f32; 4],
+  /// Number of valid entries in the light storage buffer (binding 5).
+  light_count: u32,
+  _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -102,6 +138,8 @@ struct Engine {
   /// slot N while frame N+1 is still being recorded, so the CPU never
   /// overwrites data the GPU is consuming (the old single-UBO hazard).
   global_ubos: Vec<Buffer>,
+  /// One light storage buffer per frame in flight, bound at set 0 binding 5.
+  light_storages: Vec<Buffer>,
   descriptor_pool: Option<Arc<DescriptorPool>>,
   global_layout: Option<DescriptorSetLayout>,
   material_layout: Option<DescriptorSetLayout>,
@@ -146,6 +184,7 @@ impl Engine {
       scene_target: None,
       global_sets: Vec::new(),
       global_ubos: Vec::new(),
+      light_storages: Vec::new(),
       descriptor_pool: None,
       global_layout: None,
       material_layout: None,
@@ -191,15 +230,73 @@ impl Engine {
     }
   }
 
-  /// Pack the scene's first point light for the global UBO.
-  fn point_light_uniform(&self) -> ([f32; 4], [f32; 4]) {
-    match self.scene.primary_point_light() {
-      Some((position, light)) => (
-        position.extend(light.intensity).to_array(),
-        light.color.extend(0.0).to_array(),
-      ),
-      None => ([0.0; 4], [0.0; 4]),
+  /// Pack every scene light into the per-frame storage buffer.
+  ///
+  /// The scene's legacy global directional (edited by the inspector) becomes
+  /// light 0; every `Light` component follows in ECS order.  Spot and
+  /// directional lights aim along their node's local `-Z`.
+  fn light_uniforms(&self) -> (u32, [LightGpu; MAX_LIGHTS]) {
+    let mut lights = [LightGpu::disabled(); MAX_LIGHTS];
+    let mut count = 0usize;
+
+    if self.scene.global_light_color.length_squared() > 0.0 {
+      let direction = -self.scene.global_light_dir;
+      lights[count] = LightGpu {
+        // `lightDir` is where the light comes from; shine the other way.
+        position_intensity: [0.0, 0.0, 0.0, 1.0],
+        direction_type: [
+          direction.x,
+          direction.y,
+          direction.z,
+          LightGpu::TYPE_DIRECTIONAL,
+        ],
+        color_range: [
+          self.scene.global_light_color.x,
+          self.scene.global_light_color.y,
+          self.scene.global_light_color.z,
+          0.0,
+        ],
+        params: [0.0, 0.0, -1.0, 0.0],
+      };
+      count += 1;
     }
+
+    let mut query = self.scene.ecs.query::<(&GlobalTransform, &Light)>();
+    for (global, light) in query.iter() {
+      if count >= MAX_LIGHTS {
+        eprintln!("scene: more than {MAX_LIGHTS} lights, dropping the rest");
+        break;
+      }
+
+      let (position, rotation, _) = global.0.to_scale_rotation_translation();
+      // Spot and directional lights aim along local -Z.
+      let direction = rotation * (-Vec3::Z);
+      let color_range = [
+        light.color.x,
+        light.color.y,
+        light.color.z,
+        light.range.max(0.0),
+      ];
+      let (cos_inner, cos_outer, kind) = match light.kind {
+        LightKind::Point => (0.0, 0.0, LightGpu::TYPE_POINT),
+        LightKind::Spot => (
+          light.inner_degrees.to_radians().cos(),
+          light.outer_degrees.to_radians().cos(),
+          LightGpu::TYPE_SPOT,
+        ),
+        LightKind::Directional => (0.0, 0.0, LightGpu::TYPE_DIRECTIONAL),
+      };
+
+      lights[count] = LightGpu {
+        position_intensity: [position.x, position.y, position.z, light.intensity],
+        direction_type: [direction.x, direction.y, direction.z, kind],
+        color_range,
+        params: [cos_inner, cos_outer, -1.0, 0.0],
+      };
+      count += 1;
+    }
+
+    (count as u32, lights)
   }
 
   fn initialize(&mut self, event_loop: &ActiveEventLoop) {
@@ -366,6 +463,11 @@ impl Engine {
         vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
         vk::ShaderStageFlags::FRAGMENT,
       ),
+      DescriptorBinding::new(
+        5,
+        vk::DescriptorType::STORAGE_BUFFER,
+        vk::ShaderStageFlags::FRAGMENT,
+      ),
     ];
     self.global_layout = Some(DescriptorSetLayout::new(gpu.clone(), &global_bindings)?);
 
@@ -385,6 +487,7 @@ impl Engine {
       &[
         (vk::DescriptorType::UNIFORM_BUFFER, 10),
         (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 200),
+        (vk::DescriptorType::STORAGE_BUFFER, 4),
       ],
       50,
     )?);
@@ -410,7 +513,7 @@ impl Engine {
     }
     self.environment = environment;
 
-    let (point_light_position, point_light_color) = self.point_light_uniform();
+    let (light_count, light_array) = self.light_uniforms();
     let uniforms = GlobalUniforms {
       light_dir: [0.0; 4],
       view_pos: [0.0; 4],
@@ -422,17 +525,18 @@ impl Engine {
       output_mode: if context.hdr() { 1.0 } else { 0.0 },
       ibl_scale: self.ibl_scale,
       irradiance_sh: self.irradiance_sh_uniforms(),
-      point_light_position,
-      point_light_color,
+      light_count,
+      _pad: [0; 3],
     };
 
     // Each frame in flight owns its own uniform buffer and descriptor set.
     // Writing a single shared UBO every frame raced the previous frame's
     // command buffer, which may still be reading it on the GPU.
     let uniform_size = std::mem::size_of::<GlobalUniforms>() as u64;
+    let light_size = (MAX_LIGHTS * std::mem::size_of::<LightGpu>()) as u64;
     let layout = self.global_layout.as_ref().unwrap();
     let assets = self.assets.as_ref().unwrap();
-    let mut frames: Vec<(DescriptorSet, Buffer)> = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+    let mut frames: Vec<(DescriptorSet, Buffer, Buffer)> = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
     for _frame in 0..MAX_FRAMES_IN_FLIGHT {
       let global_set = pool.allocate(layout)?;
       let mut uniform_buffer = gpu.create_buffer(
@@ -443,6 +547,15 @@ impl Engine {
       )?;
       uniform_buffer.write(bytemuck::bytes_of(&uniforms))?;
       global_set.write_buffer(0, &uniform_buffer, 0, uniform_size);
+
+      let mut light_buffer = gpu.create_buffer(
+        light_size,
+        vk::BufferUsageFlags::STORAGE_BUFFER,
+        MemoryKind::CpuToGpu,
+        "light storage buffer",
+      )?;
+      light_buffer.write(bytemuck::bytes_of(&light_array))?;
+      global_set.write_storage(5, &light_buffer, light_size);
 
       if let Some(environment) = self.environment.as_ref() {
         let sampler = environment.sampler();
@@ -458,11 +571,12 @@ impl Engine {
         global_set.write_image(4, &assets.default_white().view, sampler);
       }
 
-      frames.push((global_set, uniform_buffer));
+      frames.push((global_set, uniform_buffer, light_buffer));
     }
-    for (global_set, uniform_buffer) in frames {
+    for (global_set, uniform_buffer, light_buffer) in frames {
       self.global_sets.push(global_set);
       self.global_ubos.push(uniform_buffer);
+      self.light_storages.push(light_buffer);
     }
 
     self.descriptor_pool = Some(pool);
@@ -866,15 +980,28 @@ impl Engine {
 
     if let Some(light) = node.component("light") {
       let kind = light.str("kind").unwrap_or("point");
-      if kind == "point" {
-        let color = light.vec3_or_color("color").unwrap_or(Vec3::ONE);
-        let intensity = light.f32("intensity").unwrap_or(1.0);
-        self.scene.entity_mut(index).unwrap().light = Some(PointLight { color, intensity });
-      } else {
-        eprintln!(
-          "scene: unsupported light kind `{kind}` on node `{}`, ignoring",
-          node.name
-        );
+      let color = light.vec3_or_color("color").unwrap_or(Vec3::ONE);
+      let intensity = light.f32("intensity").unwrap_or(1.0);
+      let node_light = match kind {
+        "point" => Some(Light::point(color, intensity)),
+        "spot" => Some(Light::spot(
+          color,
+          intensity,
+          light.f32("inner").unwrap_or(15.0),
+          light.f32("outer").unwrap_or(30.0),
+          light.f32("range").unwrap_or(0.0),
+        )),
+        "directional" => Some(Light::directional(color, intensity)),
+        other => {
+          eprintln!(
+            "scene: unsupported light kind `{other}` on node `{}`, ignoring",
+            node.name
+          );
+          None
+        }
+      };
+      if let Some(node_light) = node_light {
+        self.scene.entity_mut(index).unwrap().light = Some(node_light);
       }
     }
 
@@ -1182,11 +1309,11 @@ impl Engine {
       self.input.set_capture(window, capture);
     }
 
-    let (point_light_position, point_light_color) = self.point_light_uniform();
+    let (light_count, light_array) = self.light_uniforms();
     let uniforms = GlobalUniforms {
-      light_dir: self.scene.global_light_dir.extend(0.0).to_array(),
+      light_dir: [0.0; 4],
       view_pos: self.camera.position().extend(1.0).to_array(),
-      light_color: self.scene.global_light_color.extend(1.0).to_array(),
+      light_color: [0.0; 4],
       view: self.camera.view().to_cols_array_2d(),
       proj: self.camera.projection().to_cols_array_2d(),
       exposure: self.exposure,
@@ -1194,12 +1321,15 @@ impl Engine {
       output_mode: if context.hdr() { 1.0 } else { 0.0 },
       ibl_scale: self.ibl_scale,
       irradiance_sh: self.irradiance_sh_uniforms(),
-      point_light_position,
-      point_light_color,
+      light_count,
+      _pad: [0; 3],
     };
     self
       .global_ubos[frame]
       .write(bytemuck::bytes_of(&uniforms))?;
+    self
+      .light_storages[frame]
+      .write(bytemuck::bytes_of(&light_array))?;
 
     let command_buffer = context
       .command_buffer(frame)
@@ -1578,6 +1708,7 @@ fn main() -> Result<()> {
   engine.assets = None;
   engine.global_sets.clear();
   engine.global_ubos.clear();
+  engine.light_storages.clear();
   engine.composite_sampler = None;
   engine.descriptor_pool = None;
   engine.global_layout = None;

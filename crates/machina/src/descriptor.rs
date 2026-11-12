@@ -127,6 +127,22 @@ impl DescriptorSet {
   }
 
   pub fn write_buffer(&self, binding: u32, buffer: &Buffer, offset: u64, range: u64) {
+    self.write_buffer_as(binding, buffer, offset, range, vk::DescriptorType::UNIFORM_BUFFER);
+  }
+
+  /// Bind a whole buffer as a read/write-or-read-only storage resource.
+  pub fn write_storage(&self, binding: u32, buffer: &Buffer, range: u64) {
+    self.write_buffer_as(binding, buffer, 0, range, vk::DescriptorType::STORAGE_BUFFER);
+  }
+
+  fn write_buffer_as(
+    &self,
+    binding: u32,
+    buffer: &Buffer,
+    offset: u64,
+    range: u64,
+    ty: vk::DescriptorType,
+  ) {
     let info = vk::DescriptorBufferInfo::default()
       .buffer(buffer.raw())
       .offset(offset)
@@ -134,7 +150,7 @@ impl DescriptorSet {
     let write = vk::WriteDescriptorSet::default()
       .dst_set(self.raw)
       .dst_binding(binding)
-      .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+      .descriptor_type(ty)
       .buffer_info(std::slice::from_ref(&info));
     unsafe {
       self

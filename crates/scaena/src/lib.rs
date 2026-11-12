@@ -71,21 +71,74 @@ impl Transform {
   }
 }
 
-/// A point light authored on a node and executed as an ECS component.
-#[derive(Clone, Copy, Debug)]
-pub struct PointLight {
-  pub color: Vec3,
-  pub intensity: f32,
+/// Punctual light kinds supported by the forward light array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightKind {
+  /// Shines along the node's local `-Z`; no position falloff.
+  Directional,
+  /// Omnidirectional, inverse-square falloff.
+  Point,
+  /// Cone cut out of a point light along the node's local `-Z`.
+  Spot,
 }
 
-impl Default for PointLight {
-  fn default() -> Self {
+/// A light authored on a node and executed as an ECS component.  The renderer
+/// packs all of a scene's lights into one storage-buffer array each frame, so
+/// a scene may carry any number of these (capped by `MAX_LIGHTS` in
+/// `nucleus`).
+///
+/// Spot and directional lights aim along the node's local `-Z`; rotating the
+/// node rotates the light, matching Godot's `SpotLight3D`/`DirectionalLight3D`.
+#[derive(Clone, Copy, Debug)]
+pub struct Light {
+  pub kind: LightKind,
+  pub color: Vec3,
+  pub intensity: f32,
+  /// Distance falloff cutoff for point/spot lights; `0.0` = no cutoff.
+  pub range: f32,
+  /// Spot inner cone half-angle in degrees (fully lit).
+  pub inner_degrees: f32,
+  /// Spot outer cone half-angle in degrees (falloff to zero).
+  pub outer_degrees: f32,
+}
+
+impl Light {
+  pub fn point(color: Vec3, intensity: f32) -> Self {
     Self {
-      color: Vec3::ONE,
-      intensity: 0.0,
+      kind: LightKind::Point,
+      color,
+      intensity,
+      range: 0.0,
+      inner_degrees: 0.0,
+      outer_degrees: 0.0,
+    }
+  }
+
+  pub fn spot(color: Vec3, intensity: f32, inner_degrees: f32, outer_degrees: f32, range: f32) -> Self {
+    Self {
+      kind: LightKind::Spot,
+      color,
+      intensity,
+      range,
+      inner_degrees,
+      outer_degrees,
+    }
+  }
+
+  pub fn directional(color: Vec3, intensity: f32) -> Self {
+    Self {
+      kind: LightKind::Directional,
+      color,
+      intensity,
+      range: 0.0,
+      inner_degrees: 0.0,
+      outer_degrees: 0.0,
     }
   }
 }
+
+/// Backwards-compatible alias for the point-light era.
+pub type PointLight = Light;
 
 /// The property an animation channel drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,7 +207,7 @@ pub struct Entity {
   pub mesh: Option<Rc<MeshAsset>>,
   pub material: Option<Rc<RefCell<Material>>>,
 
-  /// Optional point light executed by the ECS layer.
+  /// Optional light executed by the ECS layer.
   pub light: Option<PointLight>,
 }
 
@@ -353,9 +406,8 @@ impl Scene {
 
   /// The first point light authored in the scene, with its world position.
   ///
-  /// The forward renderer currently uploads a single punctual light; the
-  /// component model already supports more, so this is the one place to grow
-  /// when the UBO becomes an array.
+  /// Kept for the inspector; the renderer itself walks every `Light`
+  /// component when building the per-frame light array.
   pub fn primary_point_light(&self) -> Option<(Vec3, PointLight)> {
     let mut lights = self.ecs.query::<(&GlobalTransform, &PointLight)>();
     lights

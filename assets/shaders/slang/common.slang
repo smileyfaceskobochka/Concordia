@@ -9,9 +9,7 @@ public static const float PI = 3.14159265359;
 public static const float ENV_MAX_LOD = 8.0;
 
 public struct GlobalUBO {
-  public float4 lightDir;
   public float4 viewPos;
-  public float4 lightColor;
   public float4x4 view;
   public float4x4 proj;
   public float exposure;
@@ -20,9 +18,27 @@ public struct GlobalUBO {
   public float outputMode;
   public float iblScale;   // scales the specular image-based lighting
   public float4 irradianceSH[9];
-  public float4 pointLightPosition;  // xyz = world position, w = intensity (0 disables)
-  public float4 pointLightColor;     // rgb = colour
+  /// Valid entries in the light storage buffer (binding 5).
+  public uint lightCount;
+  public uint3 pad_;
 };
+
+/// One entry of the light storage buffer.  Mirrors `LightGpu` in `nucleus`.
+/// Direction and spot lights aim along their node's local `-Z`.
+public struct GpuLight {
+  /// xyz = world position (point/spot), w = intensity.
+  public float4 positionIntensity;
+  /// xyz = direction the light shines toward, w = kind.
+  public float4 directionType;
+  /// rgb = colour, a = distance cutoff (0 = none).
+  public float4 colorRange;
+  /// x = cos(inner cone), y = cos(outer cone), z = shadow index (-1 none).
+  public float4 params;
+};
+
+public static const uint LIGHT_KIND_DIRECTIONAL = 0;
+public static const uint LIGHT_KIND_POINT = 1;
+public static const uint LIGHT_KIND_SPOT = 2;
 
 public struct PushConstants {
   public float4x4 model;

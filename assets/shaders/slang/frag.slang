@@ -24,6 +24,9 @@ Sampler2D<float4> prefilterMap;
 [[vk::binding(4, 0)]]
 Sampler2D<float4> brdfLUT;
 
+[[vk::binding(5, 0)]]
+StructuredBuffer<GpuLight> lights;
+
 [[vk::binding(0, 1)]]
 Sampler2D<float4> albedoMap;
 
@@ -193,38 +196,60 @@ float4 main(FSInput input) : SV_Target {
   float coatWeight = clamp(clearcoat * coatFresnel, 0.0, 1.0);
 
   // --- DIRECT LIGHT ---
+  //
+  // Every scene light — directional, point and spot — lives in one storage
+  // buffer (set 0, binding 5).  Directional lights contribute their colour
+  // directly; point and spot lights fall off with inverse-square distance and
+  // a soft range cutoff, spots additionally masked by their cone.
 
   float3 direct = float3(0.0, 0.0, 0.0);
   float3 coatDirect = float3(0.0, 0.0, 0.0);
-  if (dot(ubo.lightColor.rgb, ubo.lightColor.rgb) > 0.0 &&
-      dot(ubo.lightDir.xyz, ubo.lightDir.xyz) > 1e-8) {
-    float3 L = normalize(-ubo.lightDir.xyz);
-    float3 radiance = ubo.lightColor.rgb;
-    direct = shadeDirect(
+  for (uint lightIndex = 0u; lightIndex < ubo.lightCount; ++lightIndex) {
+    GpuLight light = lights[lightIndex];
+    uint kind = uint(light.directionType.w + 0.5);
+
+    float3 L;
+    float3 radiance;
+
+    if (kind == LIGHT_KIND_DIRECTIONAL) {
+      if (dot(light.directionType.xyz, light.directionType.xyz) < 1e-8) {
+        continue;
+      }
+      L = normalize(-light.directionType.xyz);
+      radiance = light.colorRange.rgb * light.positionIntensity.w;
+    } else {
+      float3 toLight = light.positionIntensity.xyz - input.fragPos;
+      float distanceSq = max(dot(toLight, toLight), 1e-4);
+      L = toLight * rsqrt(distanceSq);
+      float attenuation = 1.0 / (1.0 + distanceSq);
+      radiance = light.colorRange.rgb * light.positionIntensity.w * attenuation;
+
+      // Optional distance cutoff (light range, 0 = infinite).
+      if (light.colorRange.a > 0.0 && distanceSq > light.colorRange.a * light.colorRange.a) {
+        continue;
+      }
+
+      if (kind == LIGHT_KIND_SPOT) {
+        // Cosine of the angle between the beam axis and the light→fragment
+        // direction; outside the outer cone the light contributes nothing.
+        float cosAngle = dot(-L, normalize(light.directionType.xyz));
+        float cosInner = light.params.x;
+        float cosOuter = max(light.params.y, 0.001);
+        if (cosAngle <= cosOuter) {
+          continue;
+        }
+        // Smooth falloff between the outer and inner cones.  cosOuter <
+        // cosInner, so the interpolation is built by hand rather than with
+        // `smoothstep` (which requires edge0 < edge1).
+        float t = clamp((cosAngle - cosOuter) / (cosInner - cosOuter), 0.0, 1.0);
+        radiance *= t * t * (3.0 - 2.0 * t);
+      }
+    }
+
+    direct += shadeDirect(
         N, V, L, radiance, albedo, F0, roughness, metallic, transmission, NdotV);
-    coatDirect = shadeCoat(
+    coatDirect += shadeCoat(
         N, V, L, radiance, clearcoat, coatRoughness, NdotV);
-  }
-
-  // --- POINT LIGHT ---
-  //
-  // An optional punctual light for enclosed scenes.  Intensity lives in the
-  // position's `w`; zero disables the whole branch.  The inverse-square
-  // falloff is softened at the origin so a light can sit inside a fixture.
-  float3 pointDirect = float3(0.0, 0.0, 0.0);
-  float3 pointCoat = float3(0.0, 0.0, 0.0);
-  if (ubo.pointLightPosition.w > 0.0) {
-    float3 toLight = ubo.pointLightPosition.xyz - input.fragPos;
-    float distanceSq = max(dot(toLight, toLight), 1e-4);
-    float3 pointL = toLight * rsqrt(distanceSq);
-    float attenuation = 1.0 / (1.0 + distanceSq);
-    float3 pointRadiance =
-        ubo.pointLightColor.rgb * ubo.pointLightPosition.w * attenuation;
-
-    pointDirect = shadeDirect(
-        N, V, pointL, pointRadiance, albedo, F0, roughness, metallic, transmission, NdotV);
-    pointCoat = shadeCoat(
-        N, V, pointL, pointRadiance, clearcoat, coatRoughness, NdotV);
   }
 
   // --- IBL ---
@@ -254,7 +279,7 @@ float4 main(FSInput input) : SV_Target {
 
   // --- FINAL ---
 
-  float3 color = ambient + (direct + pointDirect) * baseWeight + coatDirect + pointCoat +
+  float3 color = ambient + direct * baseWeight + coatDirect +
                  emissive * baseWeight;
 
   // Keep linear HDR radiance: the composite pass applies exposure, ACES and

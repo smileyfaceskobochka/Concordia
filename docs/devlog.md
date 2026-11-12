@@ -1,5 +1,34 @@
 # 🔥 Concordia Dev-Log (Kinda Sorta)
 
+## 📅 Dev‑Log Entry: 12.11.26 (Later) - The Light Array
+
+One directional and one point light were hard-wired into the UBO. The engine now has a real light architecture: every scene light — directional, point, spot — is packed into a per-frame storage buffer and the shader loops over all of them.
+
+### What Achieved
+
+#### 1. `scaena::Light`
+* `PointLight` grew into a general `Light` component (`kind` = directional | point | spot, plus `range` and spot cone angles). Spot and directional lights aim along their node's local `-Z`, so rotating a node rotates the light, matching Godot's convention.
+* `PointLight` survives as a type alias; the inspector's colour/intensity editing keeps working untouched.
+* The `light` component block in `.cscn` now accepts `kind = point|spot|directional`, with `inner`/`outer` (degrees) and `range` for spots. Spot cones soften smoothly between outer and inner.
+
+#### 2. Light Storage Buffer
+* Set 0 gained binding 5: a `STORAGE_BUFFER` carrying up to 64 `GpuLight` entries (64 bytes each, four float4s) — position+intensity, direction+kind, colour+range, cone/shadow params.
+* `machina::DescriptorSet::write_storage()` writes the new binding type; the pool grew a `STORAGE_BUFFER` slot.
+* Like the UBO, the light buffer is one per frame in flight — no CPU/GPU race.
+* The scene's legacy global directional (the one the inspector edits) becomes light 0; every `Light` component follows in ECS order. `GlobalUniforms` dropped its single point-light fields and carries only `lightCount`.
+
+#### 3. Shader
+* `frag.slang` replaces the two hard-coded light branches with one loop over `lights[]`: directional radiance directly, inverse-square falloff plus optional range cutoff for points, and a hand-rolled smooth cone falloff for spots (GLSL `smoothstep` demands `edge0 < edge1`; cos outer < cos inner).
+* All seven Slang shaders recompiled; the PBR shading function (`shadeDirect`/`shadeCoat`) is unchanged — the loop just feeds it more lights.
+
+```sh
+CONCORDIA_SCENE=scenes/cornell_box.cscn cargo run -p nucleus
+```
+
+<small>Adding a second point light used to mean editing the UBO struct, the shader and the inspector. Now it means writing one more line of scene file.</small>
+
+---
+
 ## 📅 Dev‑Log Entry: 12.11.26 - Startup Gets Out of Its Own Way
 
 The engine spent the first seconds of every launch doing work it did not need, in ways the GPU could not see, while the window sat invisible on Wayland. All four are fixed, plus the frames-in-flight uniform hazard.
