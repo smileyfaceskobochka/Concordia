@@ -15,9 +15,9 @@
   scene: (exposure: 1.0, background: (0.0, 0.0, 0.0)),
 
   camera: (
-    position: (0.0, 2.5, 2.3),
+    position: (0.0, 2.5, 5),
     target: (0.0, 2.4, 0.0),
-    fov: 55.0,
+    fov: 60.0,
     near: 0.1,
     far: 50.0,
   ),
@@ -32,6 +32,15 @@
     shadow_point_resolution: 1024,
     shadow_near: 0.05,
     cascade_fractions: [0.05, 0.2, 0.55, 1.0],
+    // A small neutral bounce term standing in for the wall interreflection
+    // the real Cornell box is famous for: without it every surface that
+    // faces away from the ceiling panel is pure black, and any lit strip
+    // next to those faces reads as a glaring line.
+    ambient: (0.035, 0.035, 0.04),
+    // PCSS for the punctuals: same ceiling panel as `cornell_box` (~20°
+    // emitter), soft with visible contact hardening.
+    shadow_light_angle: 20.0,
+    shadow_light_penumbra_max: 1.5,
   ),
 
   materials: [
@@ -82,7 +91,9 @@
 
       (name: "LightPanel",
         transform: (position: (0.0, 4.86, 0.75), scale: (1.7, 0.08, 1.7)),
-        mesh: (primitive: "cube", material: "panel"),
+        // The light sits inside this panel; the emitter must not cast
+        // shadows, or every shadow ray hits the panel itself.
+        mesh: (primitive: "cube", material: "panel", cast_shadows: false),
         light: (
           kind: point,
           color: (1.0, 0.95, 0.88),

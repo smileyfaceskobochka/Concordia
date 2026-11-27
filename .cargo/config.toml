@@ -1,0 +1,4 @@
+# The bundled Slang compiler (tools/slang) backs the `shader-slang` bindings
+# used by `xtask`; the bindings' build script reads this at build time.
+[env]
+SLANG_DIR = { value = "tools/slang", relative = true }

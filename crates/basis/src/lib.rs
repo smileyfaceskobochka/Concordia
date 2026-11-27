@@ -66,7 +66,10 @@ mod tests {
   #[test]
   fn asset_joins_paths_relative_to_the_asset_directory() {
     let path = asset("meshes/cube.obj");
-    assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("cube.obj"));
+    assert_eq!(
+      path.file_name().and_then(|name| name.to_str()),
+      Some("cube.obj")
+    );
     assert!(path.ends_with("assets/meshes/cube.obj"));
   }
 }

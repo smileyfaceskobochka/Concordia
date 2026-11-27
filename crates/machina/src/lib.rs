@@ -14,6 +14,7 @@ mod context;
 mod descriptor;
 mod gpu;
 mod pipeline;
+mod query;
 mod target;
 
 pub use ash::vk;
@@ -25,6 +26,7 @@ pub use gpu::{
   TextureUploadDesc,
 };
 pub use pipeline::{Pipeline, PipelineConfig, VertexLayout};
+pub use query::QueryPool;
 pub use target::{RenderTarget, ShadowTarget};
 
 /// Wait forever.

@@ -25,6 +25,9 @@ pub struct DebugStats<'a> {
   pub frame_time: f32,
   pub draw_calls: u32,
   pub vertex_count: u32,
+  /// Per-pass GPU milliseconds from the previous frame's timestamp queries:
+  /// `[shadow, scene, ui, composite]`.
+  pub gpu_pass_ms: &'a [f32; 4],
   pub camera_pos: Vec3,
   pub camera_front: Vec3,
   pub gpu_name: &'a str,
@@ -75,6 +78,7 @@ struct MaterialDefaults {
 impl Overlay {
   pub fn new(context: &Context, window: &Window) -> Result<Self> {
     let egui = egui::Context::default();
+    apply_editor_theme(&egui);
     install_fonts(&egui);
 
     let state = egui_winit::State::new(
@@ -155,36 +159,45 @@ impl Overlay {
       self.renderer.free_texture(id)?;
     }
 
-    let raw_input = self.state.take_egui_input(window);
-    let egui = self.egui.clone();
-    let show_ui = std::env::var_os("CONCORDIA_NO_UI").is_none();
-    let output = egui.run_ui(raw_input, |ui| {
-      if show_ui {
-        self.stats_window(ui, &mut stats);
-        self.inspector_window(ui, scene, stats.gpu_name, *stats.exposure);
+    // egui re-runs every frame so the readouts stay live.  Its texture
+    // deltas (font-atlas glyph uploads) go through a synchronous queue drain,
+    // which is only affordable because the fonts disable subpixel binning:
+    // without new glyph bitmap variants the atlas never rebuilds and deltas
+    // are rare (see `install_fonts`).
+    {
+      let raw_input = self.state.take_egui_input(window);
+      let egui = self.egui.clone();
+      let show_ui = std::env::var_os("CONCORDIA_NO_UI").is_none();
+      let output = egui.run_ui(raw_input, |ui| {
+        if show_ui {
+          self.stats_window(ui, &mut stats);
+          if std::env::var_os("CONCORDIA_NO_INSPECTOR").is_none() {
+            self.inspector_window(ui, scene, stats.gpu_name, *stats.exposure);
+          }
+        }
+      });
+
+      self
+        .state
+        .handle_platform_output(window, output.platform_output);
+
+      self.pixels_per_point = output.pixels_per_point;
+      self.primitives = egui.tessellate(output.shapes, output.pixels_per_point);
+
+      let mut textures_delta = output.textures_delta;
+      for (id, deltas) in textures_delta.set.drain() {
+        for delta in deltas {
+          self.renderer.set_texture(
+            context.graphics_queue(),
+            context.command_pool_raw(),
+            id,
+            &delta,
+          )?;
+        }
       }
-    });
-
-    self
-      .state
-      .handle_platform_output(window, output.platform_output);
-
-    self.pixels_per_point = output.pixels_per_point;
-    self.primitives = egui.tessellate(output.shapes, output.pixels_per_point);
-
-    let mut textures_delta = output.textures_delta;
-    for (id, deltas) in textures_delta.set.drain() {
-      for delta in deltas {
-        self.renderer.set_texture(
-          context.graphics_queue(),
-          context.command_pool_raw(),
-          id,
-          &delta,
-        )?;
-      }
+      self.pending_free.extend(textures_delta.free.drain());
+      textures_delta.clear();
     }
-    self.pending_free.extend(textures_delta.free.drain());
-    textures_delta.clear();
 
     Ok(())
   }
@@ -215,6 +228,9 @@ impl Overlay {
     command_buffer.set_viewport(extent);
     command_buffer.set_scissor(extent);
 
+    // The primitives are kept: drawing the last tessellation again on any
+    // frame that skipped a re-run keeps the UI target from sampling empty
+    // (which would blink the overlay off).
     if !self.primitives.is_empty() {
       self.renderer.cmd_draw(
         command_buffer.raw(),
@@ -222,7 +238,6 @@ impl Overlay {
         self.pixels_per_point,
         &self.primitives,
       )?;
-      self.primitives.clear();
     }
 
     command_buffer.end_rendering();
@@ -230,59 +245,104 @@ impl Overlay {
   }
 
   fn stats_window(&mut self, ui: &mut egui::Ui, stats: &mut DebugStats<'_>) {
-    egui::Window::new("Concordia Engine Stats")
+    egui::Window::new("Concordia Telemetry")
       .fixed_pos(egui::pos2(10.0, 10.0))
       .title_bar(false)
       .resizable(false)
       .collapsible(false)
       .show(ui.ctx(), |ui| {
-        ui.colored_label(egui::Color32::from_rgb(0, 204, 255), "CONCORDIA ENGINE");
-        ui.separator();
-
-        ui.label("Performance:");
-        ui.label(format!("  FPS: {:.1}", stats.fps));
-        ui.label(format!("  FT:  {:.3} ms", stats.frame_time));
-        ui.label(format!("  DC:  {}", stats.draw_calls));
-        ui.label(format!("  Vtx: {}", stats.vertex_count));
-
-        ui.separator();
-        ui.label("Camera:");
-        ui.label(format!(
-          "  Pos:   ({:.1}, {:.1}, {:.1})",
-          stats.camera_pos.x, stats.camera_pos.y, stats.camera_pos.z
-        ));
-        ui.label(format!(
-          "  Front: ({:.2}, {:.2}, {:.2})",
-          stats.camera_front.x, stats.camera_front.y, stats.camera_front.z
-        ));
-
-        ui.label("Graphics:");
-        ui.label(format!("  GPU: {}", stats.gpu_name));
-        ui.label(format!("  Out: {}", stats.output));
-        ui.add(
-          egui::Slider::new(stats.exposure, 0.05..=4.0)
-            .logarithmic(true)
-            .text("Exposure"),
-        );
-
-        ui.separator();
-        ui.label("Controls:");
-        ui.add(egui::Slider::new(stats.camera_speed, 0.1..=50.0).text("Move Speed"));
-        ui.add(egui::Slider::new(stats.camera_sensitivity, 0.01..=1.0).text("Sensitivity"));
-
-        if !*stats.capture_mouse {
-          if ui
-            .button("Enter Viewing Mode (Press ESC to exit)")
-            .clicked()
-          {
-            *stats.capture_mouse = true;
-          }
-        } else {
-          ui.colored_label(
-            egui::Color32::from_rgb(255, 128, 0),
-            "VIEWING MODE ACTIVE (ESC TO EXIT)",
+        ui.set_min_width(330.0);
+        ui.horizontal(|ui| {
+          ui.label(
+            egui::RichText::new("CONCORDIA")
+              .strong()
+              .color(egui::Color32::from_rgb(86, 205, 190)),
           );
-        }
+          ui.label(egui::RichText::new("LIVE TELEMETRY").small().weak());
+          ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (state, color) = if *stats.capture_mouse {
+              ("FLY", egui::Color32::from_rgb(239, 177, 86))
+            } else {
+              ("EDIT", egui::Color32::from_rgb(132, 190, 210))
+            };
+            ui.label(egui::RichText::new(state).small().strong().color(color));
+          });
+        });
+
+        ui.add_space(7.0);
+        ui.horizontal(|ui| {
+          telemetry_metric(ui, "FPS", &format!("{:.0}", stats.fps));
+          telemetry_metric(ui, "FRAME", &format!("{:.2} ms", stats.frame_time));
+          telemetry_metric(ui, "DRAWS", &stats.draw_calls.to_string());
+        });
+
+        egui::CollapsingHeader::new("Frame diagnostics")
+          .id_salt("telemetry_frame_diagnostics")
+          .default_open(false)
+          .show(ui, |ui| {
+            egui::Grid::new("telemetry_frame_grid")
+              .num_columns(2)
+              .spacing([18.0, 4.0])
+              .show(ui, |ui| {
+                ui.label("Vertices");
+                ui.monospace(stats.vertex_count.to_string());
+                ui.end_row();
+                for (name, value) in [
+                  ("Shadow", stats.gpu_pass_ms[0]),
+                  ("Scene", stats.gpu_pass_ms[1]),
+                  ("UI", stats.gpu_pass_ms[2]),
+                  ("Composite", stats.gpu_pass_ms[3]),
+                ] {
+                  ui.label(name);
+                  ui.monospace(format!("{value:.2} ms"));
+                  ui.end_row();
+                }
+              });
+          });
+
+        egui::CollapsingHeader::new("Camera & display")
+          .id_salt("telemetry_camera_display")
+          .default_open(true)
+          .show(ui, |ui| {
+            ui.horizontal(|ui| {
+              ui.label("Position");
+              ui.monospace(format!(
+                "{:.1}  {:.1}  {:.1}",
+                stats.camera_pos.x, stats.camera_pos.y, stats.camera_pos.z
+              ));
+            });
+            ui.horizontal(|ui| {
+              ui.label("GPU");
+              ui.label(egui::RichText::new(stats.gpu_name).small().weak());
+            });
+            ui.horizontal(|ui| {
+              ui.label("Output");
+              ui.label(egui::RichText::new(stats.output).small().weak());
+            });
+            ui.add(
+              egui::Slider::new(stats.exposure, 0.05..=4.0)
+                .logarithmic(true)
+                .text("Exposure"),
+            );
+          });
+
+        egui::CollapsingHeader::new("Navigation")
+          .id_salt("telemetry_navigation")
+          .default_open(false)
+          .show(ui, |ui| {
+            ui.add(egui::Slider::new(stats.camera_speed, 0.1..=50.0).text("Move speed"));
+            ui.add(egui::Slider::new(stats.camera_sensitivity, 0.01..=1.0).text("Sensitivity"));
+            if !*stats.capture_mouse {
+              if ui.button("Enter fly mode").clicked() {
+                *stats.capture_mouse = true;
+              }
+            } else {
+              ui.colored_label(
+                egui::Color32::from_rgb(239, 177, 86),
+                "Fly mode active · Esc to release",
+              );
+            }
+          });
       });
   }
 
@@ -506,6 +566,48 @@ impl Overlay {
     };
     ui.label(egui::RichText::new(text).small().color(color));
   }
+}
+
+fn apply_editor_theme(context: &egui::Context) {
+  context.set_theme(egui::Theme::Dark);
+  context.style_mut_of(egui::Theme::Dark, |style| {
+    let visuals = &mut style.visuals;
+    visuals.dark_mode = true;
+    visuals.override_text_color = Some(egui::Color32::from_rgb(224, 232, 234));
+    visuals.weak_text_color = Some(egui::Color32::from_rgb(135, 151, 156));
+    visuals.window_fill = egui::Color32::from_rgb(21, 29, 33);
+    visuals.panel_fill = egui::Color32::from_rgb(21, 29, 33);
+    visuals.extreme_bg_color = egui::Color32::from_rgb(13, 19, 22);
+    visuals.faint_bg_color = egui::Color32::from_rgb(34, 45, 50);
+    visuals.window_corner_radius = egui::CornerRadius::same(5);
+    visuals.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 74, 80));
+    visuals.selection.bg_fill = egui::Color32::from_rgb(40, 100, 103);
+    visuals.selection.stroke.color = egui::Color32::from_rgb(220, 241, 238);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(35, 48, 53);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(45, 66, 70);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(37, 100, 101);
+    visuals.widgets.open.bg_fill = egui::Color32::from_rgb(37, 100, 101);
+    visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(21, 29, 33);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(3);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(3);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(3);
+    visuals.widgets.open.corner_radius = egui::CornerRadius::same(3);
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.visuals.striped = true;
+  });
+}
+
+fn telemetry_metric(ui: &mut egui::Ui, label: &str, value: &str) {
+  egui::Frame::new()
+    .fill(egui::Color32::from_rgb(29, 41, 46))
+    .inner_margin(egui::Margin::symmetric(8, 5))
+    .corner_radius(3)
+    .show(ui, |ui| {
+      ui.vertical(|ui| {
+        ui.label(egui::RichText::new(label).small().weak());
+        ui.label(egui::RichText::new(value).monospace().strong());
+      });
+    });
 }
 
 fn draw_node(
@@ -1434,13 +1536,16 @@ fn node_def(scene: &Scene, index: usize, materials: &MaterialCollector) -> tabul
         .then(|| to_degrees(transform.angular_velocity)),
     },
     mesh: entity.mesh.as_ref().map(|_| tabula::MeshRefDef {
-      // Runtime meshes carry no name, and the text loader resolves only the
-      // procedural `cube`; see `scene_document` for the limitations.
+      // Runtime meshes carry no name, and the text loader only re-creates
+      // procedural primitives; glTF meshes cannot round-trip.  Saved meshes
+      // therefore fall back to the `cube` primitive — see `scene_document`
+      // for the limitations.
       primitive: Some("cube".to_string()),
       material: entity
         .material
         .as_ref()
         .map(|material| materials.ids[&(Rc::as_ptr(material) as usize)].clone()),
+      cast_shadows: Some(entity.cast_shadows),
     }),
     model: None,
     light: entity.light.as_ref().map(light_def),
@@ -1470,6 +1575,10 @@ fn light_def(light: &Light) -> tabula::LightDef {
     outer: spot.then_some(light.outer_degrees),
     cast_shadows: light.cast_shadows,
     shadow_far: (light.shadow_far != 0.0).then_some(light.shadow_far),
+    shadow_angular_size: (light.shadow_angular_size != 0.0)
+      .then_some(light.shadow_angular_size),
+    shadow_penumbra_max: (light.shadow_penumbra_max != 0.0)
+      .then_some(light.shadow_penumbra_max),
   }
 }
 
@@ -1623,10 +1732,27 @@ fn install_fonts(ctx: &egui::Context) {
     return;
   };
 
+  // Disable egui's subpixel glyph binning: binned glyphs cache up to four
+  // bitmaps per glyph, and readouts that change every frame (FPS, camera
+  // position while flying) churn new bins until the font atlas crosses the
+  // 80% fill ratio — at which point egui rebuilds the whole atlas
+  // (re-rasterizing every glyph) and the full re-upload stalls the queue.
+  // One bitmap per glyph keeps the atlas static, so moving readouts reuse
+  // the same cached bitmaps and emit no texture deltas at all.
+  let mut tweak = egui::FontTweak::default();
+  tweak.subpixel_binning = Some(false);
+
   let mut fonts = egui::FontDefinitions::default();
+  // egui's built-in defaults first (cheap Cow clones), then ours.
+  for font in fonts.font_data.values_mut() {
+    *font = std::sync::Arc::new(egui::FontData {
+      tweak: tweak.clone(),
+      ..font.as_ref().clone()
+    });
+  }
   fonts.font_data.insert(
     "jetbrains".to_owned(),
-    std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+    std::sync::Arc::new(egui::FontData::from_owned(bytes).tweak(tweak)),
   );
   for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
     fonts

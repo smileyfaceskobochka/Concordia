@@ -17,8 +17,8 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use basis::{EulerRot, Quat, Vec2, Vec3};
 use forma::{MeshData, Vertex};
 use machina::{
-  Buffer, DescriptorSet, Gpu, Image, ImageDesc, ImageView, ImageViewDesc, MemoryKind, Sampler,
-  SamplerDesc, TextureUploadDesc, vk,
+  Buffer, Gpu, Image, ImageDesc, ImageView, ImageViewDesc, MemoryKind, Sampler, SamplerDesc,
+  TextureUploadDesc, vk,
 };
 
 mod environment;
@@ -110,7 +110,10 @@ pub struct Material {
   /// `KHR_materials_transmission` factor.  Approximated with alpha blending.
   pub transmission: f32,
 
-  pub descriptor_set: Option<DescriptorSet>,
+  /// Bindless heap slot indices for the material's five textures
+  /// (albedo, normal, metallic-roughness, ao, emissive).  Assigned by the
+  /// renderer at load time; the shaders index the shared heap with these.
+  pub texture_heap_indices: [u32; 5],
 }
 
 impl Material {
@@ -135,7 +138,8 @@ impl Material {
       alpha_cutoff: 0.5,
       double_sided: false,
       transmission: 0.0,
-      descriptor_set: None,
+      // u32::MAX = "no bindless slots assigned yet" (the renderer fills these).
+      texture_heap_indices: [u32::MAX; 5],
     }
   }
 

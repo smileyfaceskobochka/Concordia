@@ -149,6 +149,22 @@ pub struct EnvironmentDef {
   /// Cascade far-bound fractions of the camera frustum depth, near → far.
   /// Defaults to engine-chosen splits when absent.
   pub cascade_fractions: Option<Vec<f32>>,
+  /// Angular size of the directional (sun) light in degrees, driving the
+  /// PCSS penumbra width (default 0.53 — the physical sun; larger values
+  /// stylize toward soft area lighting).
+  pub shadow_sun_angle: Option<f32>,
+  /// Largest PCSS filter radius in world units (default 1.0).  Also the
+  /// blocker-search radius: occluders farther than this cannot affect the
+  /// receiver's penumbra.
+  pub shadow_penumbra_max: Option<f32>,
+  /// Default angular size for punctual (point/spot) light emitters in
+  /// degrees, driving their PCSS penumbra (default 5.0).  Individual lights
+  /// override via `shadow_angular_size`.
+  pub shadow_light_angle: Option<f32>,
+  /// Default upper bound of the punctual PCSS penumbra radius in world
+  /// units (default 1.0).  Individual lights override via
+  /// `shadow_penumbra_max`.
+  pub shadow_light_penumbra_max: Option<f32>,
 }
 
 /// A material resource.
@@ -196,7 +212,8 @@ pub enum AlphaModeDef {
 #[serde(deny_unknown_fields)]
 pub struct MeshDef {
   pub id: String,
-  /// Procedural primitive name (`cube`).  Default `cube`.
+  /// Procedural primitive name: `cube`, `plane`, `sphere` (alias `ball`),
+  /// `cylinder`, `capsule`, `cone` or `torus`.  Default `cube`.
   pub primitive: Option<String>,
 }
 
@@ -221,6 +238,11 @@ pub struct MeshRefDef {
   pub primitive: Option<String>,
   /// Id of a material resource.
   pub material: Option<String>,
+  /// Whether this mesh casts shadows (Godot's `cast_shadow` equivalent).
+  /// Default true.  Lights that sit inside their own emitter mesh — a lamp
+  /// panel, a tube — must set this to false on the emitter, or every shadow
+  /// ray hits the emitter itself.
+  pub cast_shadows: Option<bool>,
 }
 
 /// glTF model import into the node's children.
@@ -252,6 +274,12 @@ pub struct LightDef {
   pub cast_shadows: bool,
   /// Shadow projection far plane for point lights, world units (0 = auto).
   pub shadow_far: Option<f32>,
+  /// Angular size of this light's emitter in degrees, driving the PCSS
+  /// penumbra width.  `None` = the scene default (`shadow_light_angle`).
+  pub shadow_angular_size: Option<f32>,
+  /// Upper bound of this light's PCSS penumbra radius in world units.
+  /// `None` = the scene default (`shadow_light_penumbra_max`).
+  pub shadow_penumbra_max: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -572,10 +600,7 @@ mod tests {
     assert_eq!(document.name, "Cornell Box");
     assert_eq!(document.scene.exposure, Some(1.25));
     assert_eq!(document.scene.background, Some([0.0, 0.0, 0.0]));
-    assert_eq!(
-      document.camera.position,
-      Some([0.0, 2.5, 2.3])
-    );
+    assert_eq!(document.camera.position, Some([0.0, 2.5, 2.3]));
     assert!(!document.environment.lighting);
     assert_eq!(document.environment.shadow_resolution, Some(2048));
     assert_eq!(
@@ -593,10 +618,7 @@ mod tests {
     let floor = &root.children[0];
     assert_eq!(floor.name, "Floor");
     assert!(floor.visible);
-    assert_eq!(
-      floor.transform.scale,
-      Some([5.1, 0.1, 5.1])
-    );
+    assert_eq!(floor.transform.scale, Some([5.1, 0.1, 5.1]));
     let mesh = floor.mesh.as_ref().unwrap();
     assert_eq!(mesh.material.as_deref(), Some("white"));
     assert_eq!(mesh.primitive.as_deref(), Some("cube"));
@@ -706,6 +728,10 @@ mod tests {
         shadow_point_resolution: Some(256),
         shadow_near: Some(0.1),
         cascade_fractions: Some(vec![0.1, 0.4, 0.8, 1.0]),
+        shadow_sun_angle: Some(1.0),
+        shadow_penumbra_max: Some(0.8),
+        shadow_light_angle: Some(6.0),
+        shadow_light_penumbra_max: Some(1.2),
       },
       materials: vec![MaterialDef {
         id: "glass".to_string(),
@@ -744,6 +770,7 @@ mod tests {
         mesh: Some(MeshRefDef {
           primitive: Some("cube".to_string()),
           material: Some("glass".to_string()),
+          cast_shadows: Some(true),
         }),
         model: Some(ModelDef {
           path: "models/helmet.glb".to_string(),
@@ -757,6 +784,8 @@ mod tests {
           outer: Some(35.0),
           cast_shadows: false,
           shadow_far: Some(30.0),
+          shadow_angular_size: Some(2.0),
+          shadow_penumbra_max: Some(0.5),
         }),
         collider: Some(ColliderDef {
           body: Some(BodyKindDef::Kinematic),

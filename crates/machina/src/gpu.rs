@@ -443,7 +443,8 @@ impl Gpu {
     layer_count: u32,
     mip_levels: u32,
   ) -> Result<()> {
-    let (src_access, dst_access, src_stage, dst_stage) = Self::transition_masks(old_layout, new_layout)?;
+    let (src_access, dst_access, src_stage, dst_stage) =
+      Self::transition_masks(old_layout, new_layout)?;
     self.with_upload_commands(|cmd| {
       Self::record_barrier(
         self,
@@ -496,7 +497,8 @@ impl Gpu {
       // One-time initialisation of shadow-map images (see `ShadowTarget`).
       Ok((
         vk::AccessFlags::empty(),
-        vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+          | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         vk::PipelineStageFlags::TOP_OF_PIPE,
         vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
       ))

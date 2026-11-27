@@ -1,5 +1,43 @@
 # 🔥 Concordia Dev-Log (Kinda Sorta)
 
+## 📅 Dev‑Log Entry: 15.11.26 - Shadows, End to End
+
+The shadow atlases were already wired in, but the Cornell blocks still looked flat. This pass settled the depth conventions, fixed the spot push constants, split `nucleus` into real modules, and verified the result by diffing frames with shadows on and off. It supersedes the "GL-style, everywhere" convention described in the 12.11 entry.
+
+### What Achieved
+
+#### 1. One Depth Convention
+* Vulkan 1.3 maps NDC z straight to `[0, 1]`, so every GL-convention light projection is remapped (`to_vulkan_depth`) before it reaches the shadow pass or the UBO. The fragment shader compares against the same mapping.
+* Directional cascades are orthographic and keep the rasterizer's NDC depth: linear in view depth, so the lookup needs no reconstruction.
+* Point and spot faces write **normalized ray distance** (`dist / far`) through `SV_Depth`. Perspective NDC depth compresses distance quadratically (`z ~ 1 - c/d`), which makes a fixed window-depth bias detach from the caster as distance grows. Linear distance keeps the bias in world units: one texel footprint scaled by the surface slope, plus slack.
+* The shadow vertex stage recovers the view-space ray from the clip position alone (clip x/y divided by the projection scale, `w = -view z`). Every clip component is projective-affine, so the varying interpolates exactly even across the huge triangles a wall projects to.
+* Sampling stays a manual 3×3 PCF over linear-filtered `D32_SFLOAT`; fragments outside a cascade or face are treated as lit, not black.
+
+#### 2. The Bug That Kept the Blocks Flat
+* The spot push-constant `flags` carried `matrix.x_axis.x` / `matrix.y_axis.y` — axes of the **view-projection**, not the projection. The vertex stage divides clip x/y by those values to rebuild the ray, so any rotated spot would have written a corrupted distance to `SV_Depth`. The fix exposes `spot_projection_scale` (`1 / tan(outer)`, aspect 1) and a unit test pins it to the projection.
+* The temporary diagnostics are gone: the forward shader no longer overrides output with world position, and the point lookup no longer dumps its intermediate values through a separate debug function.
+* Shadows were verified by rendering the same camera twice, `shadows: true` and `shadows: false`, and diffing the frames. The difference isolates the two block shadows on the floor and the wall shadows, so a plausible-looking image cannot hide a dead lookup.
+
+#### 3. `nucleus` Grew Modules
+* `main.rs` keeps `Engine` state and the application lifecycle; `scene.rs` turns RON into the node tree and ECS, builds materials and physics nodes; `renderer.rs` owns initialization and the frame loop; `shadows.rs` owns the atlases, slot bookkeeping and matrix builders; `uniforms.rs` defines `GlobalUniforms` and `LightGpu`; `capture.rs` records diagnostic readbacks; `physics.rs` bridges Rapier.
+* `GlobalUniforms` and `LightGpu` are `#[repr(C)]` with compile-time offset assertions, mirrored field for field by `core/frame.slang` and `core/types.slang`.
+* Shadow and scene passes share one command buffer and one submission; each shadow layer is a `begin_rendering`/`end_rendering` pair over a depth-only layer view, and the atlas layout toggles once per frame instead of once per layer.
+
+#### 4. The Cornell Scenes
+* `cornell_box.ron` keeps one shadow-casting point light on the ceiling panel. The panel itself is a separate cube with `cast_shadows: false`, because an emitter that casts shadows blocks its own light. The point light has `shadow_far: 12.0`, comfortably past the room's ~8.7 m diagonal.
+* `cornell_physics.ron` uses the same lighting with static walls/blocks and six dynamic cubes; the log reports 13 bodies (13 colliders), and the solver settles them on the floor.
+
+```sh
+CONCORDIA_SCENE=scenes/cornell_box.ron cargo run -p nucleus --release
+CONCORDIA_SCENE=scenes/cornell_physics.ron cargo run -p nucleus --release
+```
+
+<small>Shadow mapping is three matrices that must agree, one depth convention that must not drift, and a bias measured in the same units as the comparison. Every remaining bug was one of those three.</small>
+
+---
+
+
+
 ## 📅 Dev‑Log Entry: 12.11.26 (Night, part two) - Vulkan 1.3: No More Render Passes
 
 The whole rendering stack moves to Vulkan 1.3 dynamic rendering and synchronization2: render passes, framebuffers and the legacy barrier API are gone from the engine.

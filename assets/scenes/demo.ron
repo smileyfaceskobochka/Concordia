@@ -1,0 +1,277 @@
+// The feature demo — the scene `cargo run -p nucleus` loads when
+// `CONCORDIA_SCENE` is unset.  Every renderer and gameplay feature the engine
+// has today appears at least once:
+//
+//   environment : HDRI skybox, IBL lighting, scene-driven shadow config
+//   lights      : directional sun (CSM), shadowed point, shadowed spot,
+//                 unshadowed point on an emissive lamp panel
+//   materials   : textured PBR, pure metal, alpha blend + transmission,
+//                 emissive, unlit
+//   meshes      : procedural primitives — cubes (inline and `meshes`
+//                 resource) and a sphere under the bouncing ball
+//   models      : glTF import — DamagedHelmet (textured PBR) and
+//                 CommercialRefrigerator (skinned/animated, autoplays)
+//   hierarchy   : a spinning parent with two children
+//   physics     : static ground + glass box, dynamic cubes with CCD,
+//                 a ball collider with high restitution
+//
+// The camera starts wide; the falling cubes settle into a pile on camera.
+
+(
+  name: "Feature Demo",
+
+  scene: (exposure: 1.0, background: (0.0, 0.0, 0.0)),
+
+  camera: (
+    position: (-5.5, 6.0, -4.5),
+    target: (0.0, 1.8, 0.0),
+    up: (0.0, 1.0, 0.0),
+    fov: 55.0,
+    near: 0.1,
+    far: 100.0,
+  ),
+
+  environment: (
+    // The HDRI is both the background and the light source (SH9 diffuse +
+    // prefiltered specular), tuned down so the punctual lights still read.
+    skybox: true,
+    lighting: true,
+    ibl: 0.7,
+
+    // Shadow configuration is scene data, never engine constants.
+    shadows: true,
+    shadow_resolution: 2048,
+    shadow_spot_resolution: 1024,
+    shadow_point_resolution: 512,
+    shadow_near: 0.1,
+    cascade_fractions: [0.05, 0.2, 0.55, 1.0],
+    // PCSS: the sun reads soft at this stylized angular size; 0.53 would
+    // be the physical sun (crisper umbrae, thinner penumbrae).
+    shadow_sun_angle: 3.0,
+    shadow_penumbra_max: 0.8,
+    // Punctual lights default to a modest bulb-like emitter; the studio
+    // key spot overrides this with a tighter fixture below.
+    shadow_light_angle: 5.0,
+    shadow_light_penumbra_max: 1.0,
+  ),
+
+  materials: [
+    // Matte neutral stage keeps the showcase props readable; texture remains
+    // visible on the smaller material-demo objects.
+    (
+      id: "marble",
+      shader: "pbr",
+      albedo: (0.22, 0.24, 0.29, 1.0),
+      roughness: 0.85,
+      metallic: 0.0,
+    ),
+    // A real metal: F0 comes from the base colour (gold).
+    (
+      id: "gold",
+      shader: "pbr",
+      albedo: (1.0, 0.766, 0.336, 1.0),
+      metallic: 1.0,
+      roughness: 0.25,
+    ),
+    // Textured dielectric with a warm tint.
+    (
+      id: "tinted",
+      shader: "pbr",
+      albedo_map: "images/CubeTexture.png",
+      albedo: (1.0, 0.5, 0.5, 1.0),
+      roughness: 0.35,
+    ),
+    // Screen-space transmission + alpha blend + double-sided rendering.
+    (
+      id: "glass",
+      shader: "pbr",
+      albedo: (0.85, 0.95, 1.0, 0.25),
+      roughness: 0.05,
+      transmission: 0.9,
+      double_sided: true,
+      alpha: blend,
+    ),
+    // Light emitter: bright emissive factor, no shadow casting (a lamp that
+    // shadowed itself would block its own light).
+    (
+      id: "lamp",
+      shader: "pbr",
+      albedo: (0.05, 0.05, 0.05, 1.0),
+      emissive: (1.0, 0.85, 0.65),
+      emissive_power: 0.6,
+    ),
+    // No lighting at all — textures straight to the HDR target.
+    (
+      id: "marker",
+      shader: "unlit",
+      albedo_map: "images/CubeTexture.png",
+    ),
+    // High-roughness rubber for the bouncy ball.
+    (
+      id: "rubber",
+      shader: "pbr",
+      albedo: (0.12, 0.14, 0.18, 1.0),
+      roughness: 0.95,
+    ),
+  ],
+
+  meshes: [
+    // Named mesh resource: nodes can reference it by id instead of naming
+    // the procedural primitive inline.
+    (id: "unit-cube", primitive: "cube"),
+  ],
+
+  nodes: [
+    // --- static stage -------------------------------------------------------
+    (
+      name: "Ground",
+      transform: (position: (0.0, -0.25, 0.0), scale: (12.0, 0.5, 12.0)),
+      mesh: (primitive: "cube", material: "marble"),
+      collider: (body: static, shape: box, friction: 0.9, restitution: 0.1),
+    ),
+    (
+      name: "GlassBox",
+      transform: (position: (1.4, 0.5, 1.8), scale: (0.5, 1.0, 0.5)),
+      mesh: (primitive: "cube", material: "glass"),
+      collider: (body: static, shape: box, friction: 0.4, restitution: 0.2),
+    ),
+    (
+      name: "UnlitMarker",
+      transform: (position: (-2.9, 0.5, 1.7), scale: (0.5, 0.5, 0.5)),
+      mesh: (primitive: "cube", material: "marker", cast_shadows: false),
+    ),
+
+    // --- glTF models --------------------------------------------------------
+    // DamagedHelmet: full PBR texture set (albedo, normal, MR, AO, emissive)
+    // imported straight from the glTF material.
+    (
+      name: "DamagedHelmet",
+      transform: (position: (-1.8, 1.05, 0.5), scale: (0.9, 0.9, 0.9)),
+      model: (path: "models/gltf/DamagedHelmet.glb"),
+    ),
+    // CommercialRefrigerator: its glTF animation autoplays in a loop.
+    (
+      name: "CommercialRefrigerator",
+      transform: (position: (2.1, 0.0, -0.7), scale: (0.9, 0.9, 0.9)),
+      model: (path: "models/gltf/CommercialRefrigerator.glb"),
+    ),
+
+    // --- hierarchy + angular velocity --------------------------------------
+    (
+      name: "CenterSpinner",
+      transform: (
+        position: (0.0, 2.8, 0.0),
+        scale: (0.6, 0.6, 0.6),
+        angular_velocity: (0.0, 45.0, 0.0),
+      ),
+      mesh: (primitive: "unit-cube", material: "gold"),
+      children: [
+        (
+          name: "LeftChip",
+          transform: (position: (-1.6, 0.0, 0.0), scale: (0.35, 0.35, 0.35)),
+          mesh: (primitive: "cube", material: "marble"),
+        ),
+        (
+          name: "RightChip",
+          transform: (position: (1.6, 0.0, 0.0), scale: (0.35, 0.35, 0.35)),
+          mesh: (primitive: "cube", material: "tinted"),
+        ),
+      ],
+    ),
+
+    // --- lights -------------------------------------------------------------
+    // The sun: first shadow-casting directional owns the CSM atlas.  Lights
+    // aim along their node's local -Z, so a negative pitch tilts downward.
+    (
+      name: "Sun",
+      transform: (rotation: (-45.0, -30.0, 0.0)),
+      light: (
+        kind: directional,
+        color: (1.0, 0.96, 0.88),
+        intensity: 3.0,
+      ),
+    ),
+    // Shadowed spot key light over the stage.
+    (
+      name: "KeySpot",
+      transform: (position: (0.0, 4.6, 2.6), rotation: (-72.0, 0.0, 0.0)),
+      light: (
+        kind: spot,
+        color: (1.0, 0.9, 0.75),
+        intensity: 25.0,
+        range: 12.0,
+        inner: 14.0,
+        outer: 28.0,
+        shadow_far: 12.0,
+        // A studio fresnel is a small, tight emitter: near-hard shadows
+        // with a thin contact penumbra.
+        shadow_angular_size: 2.0,
+        shadow_penumbra_max: 0.5,
+      ),
+    ),
+    // Shadowed cool fill from the right rear.
+    (
+      name: "CoolFill",
+      transform: (position: (3.4, 1.5, -2.6)),
+      light: (
+        kind: point,
+        color: (0.35, 0.6, 1.0),
+        intensity: 10.0,
+        range: 9.0,
+        shadow_far: 12.0,
+        shadow_angular_size: 5.0,
+        shadow_penumbra_max: 1.0,
+      ),
+    ),
+    // Emissive lamp panel with a co-located warm point light.  The mesh is
+    // the visual cue only; the light component does the actual lighting.
+    (
+      name: "LampPanel",
+      transform: (position: (-3.6, 3.0, -2.8), scale: (1.4, 0.04, 0.5)),
+      mesh: (primitive: "cube", material: "lamp", cast_shadows: false),
+      light: (
+        kind: point,
+        color: (1.0, 0.85, 0.65),
+        intensity: 14.0,
+        range: 10.0,
+        cast_shadows: false,
+      ),
+    ),
+
+    // --- physics playground -------------------------------------------------
+    // Dynamic cubes with CCD drop at startup and settle into a pile.
+    (
+      name: "FallCubeA",
+      transform: (position: (0.5, 3.5, 0.5), scale: (0.5, 0.5, 0.5)),
+      mesh: (primitive: "unit-cube", material: "gold"),
+      collider: (
+        body: dynamic,
+        shape: box,
+        restitution: 0.35,
+        friction: 0.8,
+        ccd: true,
+      ),
+    ),
+    (
+      name: "FallCubeB",
+      transform: (position: (-0.3, 4.6, -0.4), scale: (0.6, 0.6, 0.6)),
+      mesh: (primitive: "unit-cube", material: "tinted"),
+      collider: (
+        body: dynamic,
+        shape: box,
+        restitution: 0.2,
+        friction: 0.8,
+        ccd: true,
+      ),
+    ),
+    // Ball collider (radius derived from world scale) with high restitution —
+    // bounces visibly before settling.  The mesh is the actual `sphere`
+    // primitive, whose 0.5 radius matches the collider's default radius.
+    (
+      name: "BouncingBall",
+      transform: (position: (0.9, 5.4, 0.0), scale: (0.6, 0.6, 0.6)),
+      mesh: (primitive: "sphere", material: "rubber"),
+      collider: (body: dynamic, shape: ball, restitution: 0.6, ccd: true),
+    ),
+  ],
+)

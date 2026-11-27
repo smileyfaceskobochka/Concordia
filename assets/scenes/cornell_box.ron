@@ -15,9 +15,9 @@
   scene: (exposure: 1.0, background: (0.0, 0.0, 0.0)),
 
   camera: (
-    position: (0.0, 2.5, 2.3),
-    target: (0.0, 2.4, 0.0),
-    fov: 55.0,
+    position: (0.0, 2.5, 6.0),
+    target: (0.0, 2.5, 0.0),
+    fov: 50.0,
     near: 0.1,
     far: 50.0,
   ),
@@ -25,13 +25,23 @@
   environment: (
     skybox: false,
     lighting: false,
-    // Shadow mapping is configured by the scene, not the engine.
     shadows: true,
     shadow_resolution: 2048,
     shadow_spot_resolution: 1024,
     shadow_point_resolution: 1024,
     shadow_near: 0.05,
     cascade_fractions: [0.05, 0.2, 0.55, 1.0],
+    // A small neutral bounce term standing in for the wall interreflection
+    // the real Cornell box is famous for: without it every surface that
+    // faces away from the ceiling panel is pure black, and any lit strip
+    // next to those faces reads as a glaring line.
+    ambient: (0.035, 0.035, 0.04),
+    // PCSS for the punctuals: the ceiling panel is a 1.5 m square area
+    // emitter a few metres above the blocks (~20° subtended), so its shadows
+    // are soft with visible contact hardening; the penumbra is capped so
+    // deep falloffs stay crisp enough to read.
+    shadow_light_angle: 20.0,
+    shadow_light_penumbra_max: 1.5,
   ),
 
   materials: [
@@ -73,10 +83,13 @@
 
       // The ceiling panel is both a mesh and the scene's only light.  Intensity
       // is divided by (1 + distance^2), so a value in the low tens fills a
-      // 5 m room.
+      // 5 m room.  The original Cornell setup has the emitter toward the back
+      // of the ceiling, so both blocks' shadows fall toward the camera.
       (name: "LightPanel",
-        transform: (position: (0.0, 4.86, 0.75), scale: (1.7, 0.08, 1.7)),
-        mesh: (primitive: "cube", material: "panel"),
+        transform: (position: (0.0, 4.86, -0.5), scale: (1.5, 0.08, 1.5)),
+        // The light sits inside this panel; the emitter must not cast
+        // shadows, or every shadow ray hits the panel itself.
+        mesh: (primitive: "cube", material: "panel", cast_shadows: false),
         light: (
           kind: point,
           color: (1.0, 0.95, 0.88),
@@ -86,15 +99,16 @@
           shadow_far: 12.0,
         )),
 
-      // The two classic blocks: the tall one on the right, the short one at
-      // the front left, both rotated slightly like the original Cornell setup.
+      // The two classic blocks: the tall one against the red wall on the
+      // left, the short one toward the front right, each rotated slightly
+      // like the original Cornell setup.
       (name: "TallBlock",
-        transform: (position: (0.95, 0.9, 0.35), rotation: (0.0, -20.0, 0.0),
+        transform: (position: (-0.9, 0.9, -0.35), rotation: (0.0, 18.0, 0.0),
           scale: (1.0, 1.8, 1.0)),
         mesh: (primitive: "cube", material: "white")),
 
       (name: "ShortBlock",
-        transform: (position: (-0.95, 0.3, 0.65), rotation: (0.0, 20.0, 0.0),
+        transform: (position: (0.9, 0.3, 0.7), rotation: (0.0, -20.0, 0.0),
           scale: (1.1, 0.6, 1.1)),
         mesh: (primitive: "cube", material: "white")),
     ]),

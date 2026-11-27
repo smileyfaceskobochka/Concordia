@@ -1,0 +1,60 @@
+// Shadow-direction probe: the light sits at the origin of the XZ plane and
+// two blocks are offset along the axes — block A at (+1, y, 0), block B at
+// (0, y, +1).  Each block's shadow must extend directly AWAY from the light
+// along the same axis, which makes any mirrored or shuffled face mapping
+// immediately visible in a top-down render.
+(
+  name: "Shadow direction probe",
+  scene: (exposure: 1.0, background: (0.0, 0.0, 0.0)),
+  camera: (
+    position: (0.0, 3.0, 7.0),
+    target: (0.0, 0.5, 0.0),
+    fov: 60.0,
+    near: 0.1,
+    far: 50.0,
+  ),
+  environment: (
+    skybox: false,
+    lighting: false,
+    shadows: true,
+    shadow_resolution: 2048,
+    shadow_spot_resolution: 1024,
+    shadow_point_resolution: 1024,
+    shadow_near: 0.05,
+    cascade_fractions: [0.05, 0.2, 0.55, 1.0],
+    // PCSS for the punctuals: the 0.5 m emitter panel ~4 m above the blocks
+    // subtends about 7°, so shadows stay near-hard with a thin penumbra.
+    shadow_light_angle: 7.0,
+    shadow_light_penumbra_max: 1.0,
+  ),
+  materials: [
+    (id: "white", shader: "pbr",
+      albedo: (0.73, 0.73, 0.73, 1.0), roughness: 0.85, metallic: 0.0),
+  ],
+  meshes: [ (id: "cube", primitive: "cube") ],
+  nodes: [
+    (name: "Room", children: [
+      (name: "Floor",
+        transform: (position: (0.0, -0.05, 0.0), scale: (6.1, 0.1, 6.1)),
+        mesh: (primitive: "cube", material: "white")),
+      (name: "Light",
+        transform: (position: (0.0, 4.0, 0.0), scale: (0.5, 0.08, 0.5)),
+        mesh: (primitive: "cube", material: "white", cast_shadows: false),
+        light: (
+          kind: point,
+          color: (1.0, 0.95, 0.88),
+          intensity: 35.0,
+          cast_shadows: true,
+          shadow_far: 12.0,
+        )),
+      // Block A: offset +1 along X.  Its shadow must extend toward +X.
+      (name: "BlockA",
+        transform: (position: (1.0, 0.5, 0.0), scale: (0.5, 1.0, 0.5)),
+        mesh: (primitive: "cube", material: "white")),
+      // Block B: offset +1 along Z.  Its shadow must extend toward +Z.
+      (name: "BlockB",
+        transform: (position: (0.0, 0.5, 1.0), scale: (0.5, 1.0, 0.5)),
+        mesh: (primitive: "cube", material: "white")),
+    ]),
+  ],
+)

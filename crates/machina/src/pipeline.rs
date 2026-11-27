@@ -28,8 +28,10 @@ pub struct PipelineConfig<'a> {
   pub depth_write: bool,
   pub depth_compare: vk::CompareOp,
   pub cull_mode: vk::CullModeFlags,
-  /// Enable straight-alpha blending for transparent materials.
-  pub blend: bool,
+  /// Enable straight-alpha blending for transparent materials.  One flag per
+  /// colour attachment (e.g. `[true, false]` blends the HDR colour but lets
+  /// the second attachment — the shadow history — overwrite).
+  pub blend: &'a [bool],
 }
 
 /// A graphics pipeline and its layout.
@@ -87,30 +89,49 @@ impl Pipeline {
       .depth_bounds_test_enable(false)
       .stencil_test_enable(false);
 
-    let mut color_attachment = vk::PipelineColorBlendAttachmentState::default()
-      .color_write_mask(
-        vk::ColorComponentFlags::R
-          | vk::ColorComponentFlags::G
-          | vk::ColorComponentFlags::B
-          | vk::ColorComponentFlags::A,
-      )
-      .blend_enable(config.blend);
-    if config.blend {
-      // Premultiplied alpha: the fragment shader outputs colour already
-      // multiplied by its coverage, except for transmitted materials where
-      // the surface reflection is added at full strength.
-      color_attachment = color_attachment
-        .src_color_blend_factor(vk::BlendFactor::ONE)
-        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-        .color_blend_op(vk::BlendOp::ADD)
-        .src_alpha_blend_factor(vk::BlendFactor::ONE)
-        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-        .alpha_blend_op(vk::BlendOp::ADD);
-    }
+    let blend_attachment = |blend: bool| {
+      let mut state = vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(
+          vk::ColorComponentFlags::R
+            | vk::ColorComponentFlags::G
+            | vk::ColorComponentFlags::B
+            | vk::ColorComponentFlags::A,
+        )
+        .blend_enable(blend);
+      if blend {
+        // Premultiplied alpha: the fragment shader outputs colour already
+        // multiplied by its coverage, except for transmitted materials where
+        // the surface reflection is added at full strength.
+        state = state
+          .src_color_blend_factor(vk::BlendFactor::ONE)
+          .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+          .color_blend_op(vk::BlendOp::ADD)
+          .src_alpha_blend_factor(vk::BlendFactor::ONE)
+          .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+          .alpha_blend_op(vk::BlendOp::ADD);
+      }
+      state
+    };
+
+    let blend_states: Vec<vk::PipelineColorBlendAttachmentState> = config
+      .color_formats
+      .iter()
+      .enumerate()
+      .map(|(index, _)| {
+        blend_attachment(
+          config
+            .blend
+            .get(index)
+            .or_else(|| config.blend.first())
+            .copied()
+            .unwrap_or(false),
+        )
+      })
+      .collect();
 
     let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
       .logic_op_enable(false)
-      .attachments(std::slice::from_ref(&color_attachment));
+      .attachments(&blend_states);
 
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic_state =
@@ -137,8 +158,8 @@ impl Pipeline {
 
     // Dynamic rendering: pipelines declare their attachment formats instead
     // of binding to a render pass.
-    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
-      .color_attachment_formats(config.color_formats);
+    let mut rendering_info =
+      vk::PipelineRenderingCreateInfo::default().color_attachment_formats(config.color_formats);
     if let Some(depth_format) = config.depth_format {
       rendering_info = rendering_info.depth_attachment_format(depth_format);
     }

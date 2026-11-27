@@ -6,3 +6,4 @@ license.workspace = true
 publish = false
 
 [dependencies]
+shader-slang = "0.1.0"

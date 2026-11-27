@@ -1,0 +1,59 @@
+// Minimal repro scene: ground + HDRI sky + one primitive sphere.  No
+// punctual lights and no shadows — every fragment is lit by IBL only, so any
+// dark spot on the sphere (especially at its top pole) implicates the
+// shading/IBL path rather than the shadow lookups.
+//
+// Run with: CONCORDIA_SCENE=scenes/sphere_probe.ron
+
+(
+  name: "Sphere Probe",
+
+  scene: (exposure: 1.0, background: (0.0, 0.0, 0.0)),
+
+  camera: (
+    position: (1.6, 2.2, 3.2),
+    target: (0.0, 0.5, 0.0),
+    up: (0.0, 1.0, 0.0),
+    fov: 55.0,
+    near: 0.1,
+    far: 100.0,
+  ),
+
+  environment: (
+    skybox: true,
+    lighting: true,
+    ibl: 0.7,
+    shadows: false,
+  ),
+
+  materials: [
+    (
+      id: "marble",
+      shader: "pbr",
+      albedo_map: "images/CubeTexture.png",
+      roughness: 0.85,
+      metallic: 0.0,
+    ),
+    (
+      id: "rubber",
+      shader: "pbr",
+      albedo: (0.12, 0.14, 0.18, 1.0),
+      roughness: 0.95,
+    ),
+  ],
+
+  meshes: [],
+
+  nodes: [
+    (
+      name: "Ground",
+      transform: (position: (0.0, -0.25, 0.0), scale: (12.0, 0.5, 12.0)),
+      mesh: (primitive: "cube", material: "marble"),
+    ),
+    (
+      name: "Sphere",
+      transform: (position: (0.0, 0.5, 0.0), scale: (1.0, 1.0, 1.0)),
+      mesh: (primitive: "sphere", material: "rubber"),
+    ),
+  ],
+)

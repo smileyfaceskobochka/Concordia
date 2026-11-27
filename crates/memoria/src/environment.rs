@@ -28,6 +28,11 @@ const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// into a single average texel.
 const ENV_MAX_LOD: f32 = 8.0;
 
+/// Preserve ordinary daylight variation while keeping the solar disk from
+/// dominating raw environment mips and their diffuse SH projection.
+const HDR_HIGHLIGHT_KNEE: f32 = 8.0;
+const HDR_HIGHLIGHT_ROLLOFF: f32 = 8.0;
+
 const BRDF_SIZE: u32 = 128;
 const BRDF_SAMPLES: u32 = 512;
 
@@ -130,6 +135,26 @@ struct HdrSource<'a> {
   height: u32,
 }
 
+/// Sanitize and compress an HDR channel before projection or f16 conversion.
+/// Non-finite samples are discarded; positive infinity must not become a
+/// maximum-half-float hotspot. A soft knee limits the solar peak while leaving
+/// ordinary environment radiance unchanged.
+#[inline]
+fn sanitize_hdr_channel(value: f32) -> f32 {
+  if !value.is_finite() || value <= 0.0 {
+    return 0.0;
+  }
+
+  let value = value.min(f16::MAX.to_f32());
+  if value <= HDR_HIGHLIGHT_KNEE {
+    value
+  } else {
+    HDR_HIGHLIGHT_KNEE
+      + HDR_HIGHLIGHT_ROLLOFF * (value - HDR_HIGHLIGHT_KNEE)
+        / (value - HDR_HIGHLIGHT_KNEE + HDR_HIGHLIGHT_ROLLOFF)
+  }
+}
+
 /// Project the HDRI onto nine real spherical-harmonic bands and convolve them
 /// with the clamped cosine kernel.
 fn compute_irradiance_sh(source: &HdrSource<'_>) -> [[f32; 4]; 9] {
@@ -162,9 +187,9 @@ fn compute_irradiance_sh(source: &HdrSource<'_>) -> [[f32; 4]; 9] {
               let basis = sh_basis(direction);
               let offset = (y * source.width as usize + x) * 3;
               let color = [
-                source.pixels[offset],
-                source.pixels[offset + 1],
-                source.pixels[offset + 2],
+                sanitize_hdr_channel(source.pixels[offset]),
+                sanitize_hdr_channel(source.pixels[offset + 1]),
+                sanitize_hdr_channel(source.pixels[offset + 2]),
               ];
 
               for (band, value) in basis.iter().enumerate() {
@@ -524,9 +549,9 @@ fn downsample_hdr(source: &HdrSource<'_>, out_width: u32, out_height: u32) -> Ve
         for x in x0..x1 {
           let offset = (y * in_width + x) * 3;
           weight_sum += weight;
-          sum[0] += source.pixels[offset] * weight;
-          sum[1] += source.pixels[offset + 1] * weight;
-          sum[2] += source.pixels[offset + 2] * weight;
+          sum[0] += sanitize_hdr_channel(source.pixels[offset]) * weight;
+          sum[1] += sanitize_hdr_channel(source.pixels[offset + 1]) * weight;
+          sum[2] += sanitize_hdr_channel(source.pixels[offset + 2]) * weight;
         }
       }
 
@@ -568,7 +593,12 @@ fn rgba16_bytes(source: &HdrSource<'_>) -> Vec<u8> {
             for x in 0..width {
               let offset = (y * width + x) * 3;
               let pixel = &source.pixels[offset..offset + 3];
-              for channel in [pixel[0], pixel[1], pixel[2], 1.0] {
+              for channel in [
+                sanitize_hdr_channel(pixel[0]),
+                sanitize_hdr_channel(pixel[1]),
+                sanitize_hdr_channel(pixel[2]),
+                1.0,
+              ] {
                 bytes.extend_from_slice(&f16::from_f32(channel).to_le_bytes());
               }
             }
@@ -599,6 +629,19 @@ fn half_bytes(texels: &[[f32; 4]]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn sanitize_hdr_channel_discards_non_finite_and_compresses_highlights() {
+    assert_eq!(sanitize_hdr_channel(f32::NAN), 0.0);
+    assert_eq!(sanitize_hdr_channel(f32::INFINITY), 0.0);
+    assert_eq!(sanitize_hdr_channel(f32::NEG_INFINITY), 0.0);
+    assert_eq!(sanitize_hdr_channel(-1e30), 0.0);
+    assert_eq!(sanitize_hdr_channel(0.0), 0.0);
+    assert_eq!(sanitize_hdr_channel(1.5), 1.5);
+    assert_eq!(sanitize_hdr_channel(8.0), 8.0);
+    assert_eq!(sanitize_hdr_channel(16.0), 12.0);
+    assert!(sanitize_hdr_channel(f16::MAX.to_f32()) < 16.0);
+  }
 
   #[test]
   fn uniform_environment_collapses_to_dc() {

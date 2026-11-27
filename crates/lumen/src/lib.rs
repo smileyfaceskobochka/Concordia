@@ -12,25 +12,22 @@ use anyhow::Result;
 use forma::Vertex;
 use machina::{Context, DescriptorSetLayout, Pipeline, PipelineConfig, VertexLayout, vk};
 
-const VERT: &[u8] = include_bytes!("../../../assets/shaders/compiled/slang/vert.spv");
-const FRAG: &[u8] = include_bytes!("../../../assets/shaders/compiled/slang/frag.spv");
-const UNLIT_FRAG: &[u8] = include_bytes!("../../../assets/shaders/compiled/slang/unlit_frag.spv");
-const SKYBOX_VERT: &[u8] = include_bytes!("../../../assets/shaders/compiled/slang/skybox_vert.spv");
-const SKYBOX_FRAG: &[u8] = include_bytes!("../../../assets/shaders/compiled/slang/skybox_frag.spv");
-const COMPOSITE_VERT: &[u8] =
-  include_bytes!("../../../assets/shaders/compiled/slang/composite_vert.spv");
-const COMPOSITE_FRAG: &[u8] =
-  include_bytes!("../../../assets/shaders/compiled/slang/composite_frag.spv");
-const SHADOW_VERT: &[u8] =
-  include_bytes!("../../../assets/shaders/compiled/slang/shadow_vert.spv");
-const SHADOW_FRAG: &[u8] =
-  include_bytes!("../../../assets/shaders/compiled/slang/shadow_frag.spv");
+const VERT: &[u8] = include_bytes!("../../../assets/spv/forward.vertex.spv");
+const FRAG: &[u8] = include_bytes!("../../../assets/spv/forward.fragment.spv");
+const UNLIT_FRAG: &[u8] = include_bytes!("../../../assets/spv/unlit.fragment.spv");
+const SKYBOX_VERT: &[u8] = include_bytes!("../../../assets/spv/sky.vertex.spv");
+const SKYBOX_FRAG: &[u8] = include_bytes!("../../../assets/spv/sky.fragment.spv");
+const COMPOSITE_VERT: &[u8] = include_bytes!("../../../assets/spv/fullscreen.vertex.spv");
+const COMPOSITE_FRAG: &[u8] = include_bytes!("../../../assets/spv/tonemap.fragment.spv");
+const UI_COMPOSITE_FRAG: &[u8] = include_bytes!("../../../assets/spv/ui_composite.fragment.spv");
+const SHADOW_VERT: &[u8] = include_bytes!("../../../assets/spv/shadow.vertex.spv");
+const SHADOW_FRAG: &[u8] = include_bytes!("../../../assets/spv/shadow.fragment.spv");
 
 /// A position-only vertex layout for the depth-only shadow pipeline.
 pub const SHADOW_VERTEX_LAYOUT: fn() -> VertexLayout = || VertexLayout {
   binding: vk::VertexInputBindingDescription {
     binding: 0,
-    stride: std::mem::size_of::<[f32; 3]>() as u32,
+    stride: std::mem::size_of::<Vertex>() as u32,
     input_rate: vk::VertexInputRate::VERTEX,
   },
   attributes: vec![vk::VertexInputAttributeDescription {
@@ -45,6 +42,7 @@ pub const SHADOW_VERTEX_LAYOUT: fn() -> VertexLayout = || VertexLayout {
 pub struct ShaderRegistry {
   pipelines: HashMap<String, Pipeline>,
   composite: Pipeline,
+  ui_composite: Pipeline,
   /// Depth-only pipeline for every shadow pass (directional/point/spot).
   shadow: Pipeline,
 }
@@ -57,15 +55,28 @@ impl ShaderRegistry {
   pub fn new(
     context: &Context,
     global_layout: &DescriptorSetLayout,
-    material_layout: &DescriptorSetLayout,
+    bindless_layout: &DescriptorSetLayout,
     composite_layout: &DescriptorSetLayout,
     swapchain_format: vk::Format,
   ) -> Result<Self> {
     let vertex_layout = Vertex::layout();
-    let scene_layouts = [global_layout, material_layout];
+    let scene_layouts = [global_layout, bindless_layout];
 
-    // The offscreen scene target: linear HDR colour + depth.
-    let scene_color_formats = [vk::Format::R16G16B16A16_SFLOAT];
+    // Matches `PushConstants` in `core/types.slang` and `nucleus::uniforms::PushConstants`.
+    const MATERIAL_PUSH_SIZE: u32 = 160;
+
+    // The offscreen scene target: linear HDR colour + one single-channel
+    // shadow-visibility history attachment per shadowed light (CSM, spot
+    // slots, point slots — temporal PCSS accumulation; see
+    // `core/frame.slang` bindings 10/11 and `shadows.slang`).
+    let scene_color_formats = [
+      vk::Format::R16G16B16A16_SFLOAT,
+      vk::Format::R16_SFLOAT,
+      vk::Format::R16_SFLOAT,
+      vk::Format::R16_SFLOAT,
+      vk::Format::R16_SFLOAT,
+      vk::Format::R16_SFLOAT,
+    ];
     let scene_depth_format = Some(vk::Format::D32_SFLOAT);
 
     let build =
@@ -77,7 +88,7 @@ impl ShaderRegistry {
             fragment_spirv,
             vertex_layout: &vertex_layout,
             descriptor_set_layouts: &scene_layouts,
-            push_constant_size: 128,
+            push_constant_size: MATERIAL_PUSH_SIZE,
             color_formats: &scene_color_formats,
             depth_format: scene_depth_format,
             depth_test: true,
@@ -90,7 +101,10 @@ impl ShaderRegistry {
             } else {
               vk::CullModeFlags::BACK
             },
-            blend,
+            // Blended surfaces composite the HDR colour but overwrite the
+            // history attachments: they blend their own temporal terms in
+            // the shader (see the forward pass).
+            blend: &[blend, false, false, false, false, false],
           },
         )
       };
@@ -110,14 +124,16 @@ impl ShaderRegistry {
         fragment_spirv: SKYBOX_FRAG,
         vertex_layout: &vertex_layout,
         descriptor_set_layouts: &scene_layouts,
-        push_constant_size: 128,
+        push_constant_size: MATERIAL_PUSH_SIZE,
         color_formats: &scene_color_formats,
         depth_format: scene_depth_format,
         depth_test: true,
         depth_write: false,
         depth_compare: vk::CompareOp::ALWAYS,
         cull_mode: vk::CullModeFlags::NONE,
-        blend: false,
+        // The skybox writes only the colour attachment; the history
+        // attachments keep their load-op clear (1.0 = fully lit).
+        blend: &[false, false, false, false, false, false],
       },
     )?;
     pipelines.insert("skybox".to_string(), skybox);
@@ -144,7 +160,26 @@ impl ShaderRegistry {
         depth_write: false,
         depth_compare: vk::CompareOp::ALWAYS,
         cull_mode: vk::CullModeFlags::NONE,
-        blend: false,
+        blend: &[false],
+      },
+    )?;
+
+    // UI layer: premultiplied blend of the overlay target over the swapchain.
+    let ui_composite = Pipeline::new(
+      context.gpu_arc(),
+      &PipelineConfig {
+        vertex_spirv: COMPOSITE_VERT,
+        fragment_spirv: UI_COMPOSITE_FRAG,
+        vertex_layout: &fullscreen_layout,
+        descriptor_set_layouts: &[composite_layout],
+        push_constant_size: 0,
+        color_formats: std::slice::from_ref(&swapchain_format),
+        depth_format: None,
+        depth_test: false,
+        depth_write: false,
+        depth_compare: vk::CompareOp::ALWAYS,
+        cull_mode: vk::CullModeFlags::NONE,
+        blend: &[true],
       },
     )?;
 
@@ -165,19 +200,24 @@ impl ShaderRegistry {
         // Window depth grows with distance, so closer geometry wins with LESS.
         depth_compare: vk::CompareOp::LESS,
         cull_mode: vk::CullModeFlags::NONE,
-        blend: false,
+        blend: &[],
       },
     )?;
 
     Ok(Self {
       pipelines,
       composite,
+      ui_composite,
       shadow,
     })
   }
 
   pub fn composite(&self) -> &Pipeline {
     &self.composite
+  }
+
+  pub fn ui_composite(&self) -> &Pipeline {
+    &self.ui_composite
   }
 
   /// The depth-only shadow pipeline, created against every `ShadowTarget`'s

@@ -5,7 +5,9 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use ash::{
   Entry, Instance,
   ext::{debug_utils, hdr_metadata, swapchain_colorspace},
-  khr::{surface, swapchain},
+  khr::{
+    dynamic_rendering_local_read, maintenance5, maintenance6, push_descriptor, surface, swapchain,
+  },
   vk,
 };
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -18,9 +20,21 @@ use crate::{
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 
-/// The engine targets Vulkan 1.3: dynamic rendering (no render passes) and
-/// synchronization2 barriers are core features at this version.
-const REQUIRED_API_VERSION: u32 = vk::make_api_version(0, 1, 3, 0);
+/// The oldest engine-supported API.  Vulkan 1.3 guarantees dynamic rendering
+/// (no render passes), synchronization2 barriers and the 1.3 core feature
+/// set; devices below this are skipped entirely.
+const MIN_API_VERSION: u32 = vk::make_api_version(0, 1, 3, 0);
+/// The API the engine requests: Vulkan 1.4.  The instance request is clamped
+/// to what the loader supports, and every 1.4-only feature comes through the
+/// extensions it was promoted from (`VK_KHR_*`), enabled when present — so a
+/// 1.3-only implementation still runs with the full 1.3 core feature set.
+const PREFERRED_API_VERSION: u32 = vk::make_api_version(0, 1, 4, 0);
+
+/// Size of the largest push-constant block in the engine's shaders (the
+/// material block in `core/types.slang`, mirrored by `nucleus`'s
+/// `PushConstants`).  Vulkan 1.3 guarantees only 128 bytes, so device
+/// creation verifies the limit instead of silently truncating.
+pub const REQUIRED_PUSH_CONSTANTS_SIZE: u32 = 160;
 
 /// HDR10 uses the SMPTE ST 2084 (PQ) transfer function with Rec. 2020
 /// primaries.  The swapchain is a 10-bit UNORM format, so the shaders encode
@@ -76,9 +90,12 @@ impl Context {
 
     let available_layers = unsafe { entry.enumerate_instance_layer_properties() }
       .context("failed to enumerate instance layers")?;
-    let validation = available_layers
-      .iter()
-      .any(|layer| layer.layer_name_as_c_str() == Ok(VALIDATION_LAYER));
+    // Validation layers are a debug-build luxury: they intercept every driver
+    // call and can cost an order of magnitude of CPU frame time.
+    let validation = cfg!(debug_assertions)
+      && available_layers
+        .iter()
+        .any(|layer| layer.layer_name_as_c_str() == Ok(VALIDATION_LAYER));
 
     let extension_props = unsafe { entry.enumerate_instance_extension_properties(None) }
       .context("failed to enumerate instance extensions")?;
@@ -113,7 +130,17 @@ impl Context {
       .application_version(vk::make_api_version(0, 0, 1, 0))
       .engine_name(c"Concordia")
       .engine_version(vk::make_api_version(0, 0, 1, 0))
-      .api_version(REQUIRED_API_VERSION);
+      .api_version({
+        // Old loaders reject API versions they do not know, so clamp the
+        // request to the loader's own version: 1.4 on a current loader, 1.3
+        // (or older) otherwise.  The engine still works on 1.3-only
+        // implementations because 1.4 features come from the promoted
+        // VK_KHR extensions, enabled only when present.
+        let loader_version = unsafe { entry.try_enumerate_instance_version() }
+          .unwrap_or(None)
+          .unwrap_or(vk::make_api_version(0, 1, 0, 0));
+        PREFERRED_API_VERSION.min(loader_version)
+      });
 
     let instance_info = vk::InstanceCreateInfo::default()
       .application_info(&app_info)
@@ -161,26 +188,168 @@ impl Context {
     let has_hdr_metadata = device_extension_props
       .iter()
       .any(|ext| ext.extension_name_as_c_str() == Ok(hdr_metadata::NAME));
+    let mut draw_param_features =
+      vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(true);
+    // Vulkan 1.2 core features (all guaranteed supported at 1.3+): the
+    // descriptor-indexing suite for bindless-style sets, timeline semaphores,
+    // buffer device addresses, scalar layout, and the other promoted
+    // conveniences the engine or its shaders may reach for.
+    let mut vulkan12_features = vk::PhysicalDeviceVulkan12Features::default()
+      .descriptor_indexing(true)
+      .runtime_descriptor_array(true)
+      .shader_sampled_image_array_non_uniform_indexing(true)
+      .shader_uniform_buffer_array_non_uniform_indexing(true)
+      .shader_storage_buffer_array_non_uniform_indexing(true)
+      .descriptor_binding_sampled_image_update_after_bind(true)
+      .descriptor_binding_storage_image_update_after_bind(true)
+      .descriptor_binding_uniform_buffer_update_after_bind(true)
+      .descriptor_binding_storage_buffer_update_after_bind(true)
+      .descriptor_binding_update_unused_while_pending(true)
+      .descriptor_binding_partially_bound(true)
+      .timeline_semaphore(true)
+      .buffer_device_address(true)
+      .scalar_block_layout(true)
+      .uniform_buffer_standard_layout(true)
+      .host_query_reset(true)
+      .draw_indirect_count(true)
+      .shader_output_viewport_index(true)
+      .shader_output_layer(true)
+      .shader_subgroup_extended_types(true)
+      .separate_depth_stencil_layouts(true)
+      .imageless_framebuffer(true)
+      .uniform_and_storage_buffer8_bit_access(true)
+      .vulkan_memory_model(true);
+    // Vulkan 1.3 core features: rendering without render passes, the
+    // synchronization2 barrier API, and the rest of the 1.3-promoted set.
+    let mut vulkan13_features = vk::PhysicalDeviceVulkan13Features::default()
+      .dynamic_rendering(true)
+      .synchronization2(true)
+      .pipeline_creation_cache_control(true)
+      .shader_demote_to_helper_invocation(true)
+      .shader_zero_initialize_workgroup_memory(true)
+      .maintenance4(true)
+      .shader_integer_dot_product(true);
+    // Vulkan 1.4 core was assembled from these extensions; ash's headers
+    // (1.3.281) predate the 1.4 feature struct, so the features come from the
+    // promoted KHR structs.  Enable each only when the extension is present —
+    // a 1.4-advertising device always exposes them, and 1.3-only drivers that
+    // shipped the extensions still get the functionality.
+    let has_dynamic_rendering_local_read = device_extension_props
+      .iter()
+      .any(|ext| ext.extension_name_as_c_str() == Ok(dynamic_rendering_local_read::NAME));
+    let has_maintenance5 = device_extension_props
+      .iter()
+      .any(|ext| ext.extension_name_as_c_str() == Ok(maintenance5::NAME));
+    let has_maintenance6 = device_extension_props
+      .iter()
+      .any(|ext| ext.extension_name_as_c_str() == Ok(maintenance6::NAME));
+    // Push descriptors additionally require maxPushDescriptors > 0, which
+    // lives in the extension's properties struct (chained into the
+    // properties2 query).
+    let device_properties = unsafe { instance.get_physical_device_properties(physical_device) };
+    let mut push_descriptor_props = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
+    {
+      let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut push_descriptor_props);
+      unsafe { instance.get_physical_device_properties2(physical_device, &mut properties2) };
+    }
+    let has_push_descriptor = device_extension_props
+      .iter()
+      .any(|ext| ext.extension_name_as_c_str() == Ok(push_descriptor::NAME))
+      && push_descriptor_props.max_push_descriptors > 0;
+    let mut local_read_features = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default()
+      .dynamic_rendering_local_read(true);
+    let mut maintenance5_features =
+      vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
+    let mut maintenance6_features =
+      vk::PhysicalDeviceMaintenance6FeaturesKHR::default().maintenance6(true);
     let mut device_extensions = vec![swapchain::NAME.as_ptr()];
     if has_hdr_metadata {
       device_extensions.push(hdr_metadata::NAME.as_ptr());
     }
-    let mut draw_param_features =
-      vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(true);
-    // Vulkan 1.3 core features: rendering without render passes and the
-    // synchronization2 barrier API.
-    let mut vulkan13_features = vk::PhysicalDeviceVulkan13Features::default()
-      .dynamic_rendering(true)
-      .synchronization2(true);
+    if has_dynamic_rendering_local_read {
+      device_extensions.push(dynamic_rendering_local_read::NAME.as_ptr());
+    }
+    if has_maintenance5 {
+      device_extensions.push(maintenance5::NAME.as_ptr());
+    }
+    if has_maintenance6 {
+      device_extensions.push(maintenance6::NAME.as_ptr());
+    }
+    if has_push_descriptor {
+      device_extensions.push(push_descriptor::NAME.as_ptr());
+    }
     let device_info = vk::DeviceCreateInfo::default()
       .queue_create_infos(&queue_infos)
       .enabled_extension_names(&device_extensions)
       .push_next(&mut draw_param_features)
+      .push_next(&mut vulkan12_features)
       .push_next(&mut vulkan13_features);
+    let device_info = if has_dynamic_rendering_local_read {
+      device_info.push_next(&mut local_read_features)
+    } else {
+      device_info
+    };
+    let device_info = if has_maintenance5 {
+      device_info.push_next(&mut maintenance5_features)
+    } else {
+      device_info
+    };
+    let device_info = if has_maintenance6 {
+      device_info.push_next(&mut maintenance6_features)
+    } else {
+      device_info
+    };
 
     let device = unsafe { instance.create_device(physical_device, &device_info, None) }
       .context("failed to create Vulkan device")?;
+    {
+      // The material push block is 160 bytes (five float4s plus the bindless
+      // emissive index); `REQUIRED_PUSH_CONSTANTS_SIZE` mirrors nucleus's
+      // `PushConstants`.  Vulkan 1.3 only guarantees 128, so verify rather
+      // than render with truncated constants on a hypothetical min-spec device.
+      let required = REQUIRED_PUSH_CONSTANTS_SIZE;
+      if device_properties.limits.max_push_constants_size < required {
+        unsafe { device.destroy_device(None) };
+        bail!(
+          "device reports maxPushConstantsSize = {}, the engine needs {}",
+          device_properties.limits.max_push_constants_size,
+          required
+        );
+      }
+    }
     let queue = unsafe { device.get_device_queue(queue_family, 0) };
+    {
+      // One-line capability report: effective API, every 1.4-era extension
+      // we picked up, and the feature flags the driver accepted.
+      let version = device_properties.api_version;
+      let api = format!(
+        "{}.{}.{}",
+        vk::api_version_major(version),
+        vk::api_version_minor(version),
+        vk::api_version_patch(version)
+      );
+      let mut extensions: Vec<&'static str> = Vec::new();
+      if has_dynamic_rendering_local_read {
+        extensions.push("dynamic_rendering_local_read");
+      }
+      if has_maintenance5 {
+        extensions.push("maintenance5");
+      }
+      if has_maintenance6 {
+        extensions.push("maintenance6");
+      }
+      if has_push_descriptor {
+        extensions.push("push_descriptor");
+      }
+      eprintln!(
+        "vulkan: API {api} on {gpu_name}; 1.2 core [descriptorIndexing + runtimeDescriptorArray, timelineSemaphore, bufferDeviceAddress, scalarBlockLayout, hostQueryReset, shaderFloatControls, drawIndirectCount, vulkanMemoryModel]; 1.3 core [dynamicRendering, synchronization2, pipelineCreationCacheControl, demoteToHelper, zeroInitWorkgroup, maintenance4]; 1.4 promoted [{}]",
+        if extensions.is_empty() {
+          "none".to_string()
+        } else {
+          extensions.join(", ")
+        }
+      );
+    }
     let hdr_metadata = has_hdr_metadata.then(|| hdr_metadata::Device::new(&instance, &device));
 
     let gpu = match Gpu::new(
@@ -768,8 +937,10 @@ fn select_physical_device(
   for physical_device in devices {
     let props = unsafe { instance.get_physical_device_properties(physical_device) };
 
-    // Vulkan 1.3 is required: dynamic rendering and synchronization2 are core.
-    if props.api_version < REQUIRED_API_VERSION {
+    // Vulkan 1.3 is the minimum: dynamic rendering and synchronization2 are
+    // core there.  1.4-only functionality is optional (promoted extensions,
+    // enabled when present), so a 1.3-only driver remains usable.
+    if props.api_version < MIN_API_VERSION {
       continue;
     }
 

@@ -211,7 +211,10 @@ mod tests {
       assert_close(axis.length(), 1.0, "row length");
       for column in (row + 1)..3 {
         let other = Vec3::new(columns[0][column], columns[1][column], columns[2][column]);
-        assert!(axis.dot(other).abs() < TOLERANCE, "rows {row}/{column} not orthogonal");
+        assert!(
+          axis.dot(other).abs() < TOLERANCE,
+          "rows {row}/{column} not orthogonal"
+        );
       }
     }
   }
@@ -285,7 +288,11 @@ mod tests {
     // Vulkan flip: the y scale is negated relative to the OpenGL convention.
     assert_close(projection.y_axis.y, -f, "fov");
     assert_close(projection.x_axis.x, f / 2.0, "aspect");
-    assert_close(projection.z_axis.z, (50.0 + 0.5) / (0.5 - 50.0), "near/far depth");
+    assert_close(
+      projection.z_axis.z,
+      (50.0 + 0.5) / (0.5 - 50.0),
+      "near/far depth",
+    );
     assert_close(
       projection.w_axis.z,
       (2.0 * 50.0 * 0.5) / (0.5 - 50.0),

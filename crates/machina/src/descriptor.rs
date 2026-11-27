@@ -127,12 +127,24 @@ impl DescriptorSet {
   }
 
   pub fn write_buffer(&self, binding: u32, buffer: &Buffer, offset: u64, range: u64) {
-    self.write_buffer_as(binding, buffer, offset, range, vk::DescriptorType::UNIFORM_BUFFER);
+    self.write_buffer_as(
+      binding,
+      buffer,
+      offset,
+      range,
+      vk::DescriptorType::UNIFORM_BUFFER,
+    );
   }
 
   /// Bind a whole buffer as a read/write-or-read-only storage resource.
   pub fn write_storage(&self, binding: u32, buffer: &Buffer, range: u64) {
-    self.write_buffer_as(binding, buffer, 0, range, vk::DescriptorType::STORAGE_BUFFER);
+    self.write_buffer_as(
+      binding,
+      buffer,
+      0,
+      range,
+      vk::DescriptorType::STORAGE_BUFFER,
+    );
   }
 
   fn write_buffer_as(
@@ -170,6 +182,57 @@ impl DescriptorSet {
       .dst_binding(binding)
       .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
       .image_info(std::slice::from_ref(&info));
+    unsafe {
+      self
+        .gpu
+        .device()
+        .update_descriptor_sets(std::slice::from_ref(&write), &[]);
+    }
+  }
+
+  /// Write one entry of a descriptor array (the bindless heap).
+  pub fn write_image_at(
+    &self,
+    binding: u32,
+    array_element: u32,
+    view: &ImageView,
+    sampler: &Sampler,
+  ) {
+    let info = vk::DescriptorImageInfo::default()
+      .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+      .image_view(view.raw())
+      .sampler(sampler.raw());
+    let write = vk::WriteDescriptorSet::default()
+      .dst_set(self.raw)
+      .dst_binding(binding)
+      .dst_array_element(array_element)
+      .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+      .image_info(std::slice::from_ref(&info));
+    unsafe {
+      self
+        .gpu
+        .device()
+        .update_descriptor_sets(std::slice::from_ref(&write), &[]);
+    }
+  }
+
+  /// Fill `count` entries of a descriptor array with one texture — used to
+  /// initialise the whole bindless heap with a default so every slot is
+  /// valid even before a material claims its indices.
+  pub fn fill_images(&self, binding: u32, count: u32, view: &ImageView, sampler: &Sampler) {
+    let infos: Vec<vk::DescriptorImageInfo> = (0..count)
+      .map(|_| {
+        vk::DescriptorImageInfo::default()
+          .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+          .image_view(view.raw())
+          .sampler(sampler.raw())
+      })
+      .collect();
+    let write = vk::WriteDescriptorSet::default()
+      .dst_set(self.raw)
+      .dst_binding(binding)
+      .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+      .image_info(&infos);
     unsafe {
       self
         .gpu

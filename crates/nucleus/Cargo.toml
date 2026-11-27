@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 basis.workspace = true
 bytemuck.workspace = true
+image.workspace = true
 forma.workspace = true
 glam.workspace = true
 lumen.workspace = true

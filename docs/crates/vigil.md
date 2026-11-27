@@ -1,27 +1,31 @@
 # vigil
 
-`crates/vigil/src/lib.rs` (1639 lines) — the egui debug overlay and scene inspector. It replaces the old SDL3 + ImGui overlay with `egui-winit` for input and `egui-ash-renderer` for rendering. Layout follows the original: performance stats top-left, inspector and hierarchy top-right.
+`crates/vigil/src/lib.rs` (1677 lines) — the egui debug overlay and scene inspector. It owns an `egui::Context`, the `egui-winit` bridge and an `egui-ash-renderer` `Renderer`, and draws both windows into a private offscreen `R8G8B8A8_SRGB` target that `nucleus` composites over the tone-mapped scene. Window layout follows the original SDL3 + ImGui overlay: performance stats top-left, inspector top-right.
 
 ## Purpose
 
-- Own the egui context, the winit bridge and the Vulkan renderer.
-- Render the UI into its **own offscreen sRGB target** so it never has to be tone mapped.
-- Provide the two windows: *Concordia Engine Stats* and *Scene Inspector*.
+- Own the egui context, the winit input bridge and the Vulkan UI renderer.
+- Render the UI into its **own sRGB target** so it never passes through tone mapping or the HDR scene format.
+- Show two windows: *Concordia Engine Stats* and *Scene Inspector*.
+- Edit the live scene graph in place (transforms, meshes, lights, materials, animation playback) and serialise scenes/materials back to `assets/`.
 
-## Key types
+## Public API
 
 ```rust
-/// Per-frame values shown by the stats window.
+/// Per-frame values shown by the stats window.  Every control is a `&mut`
+/// into engine state, so the overlay writes straight back into it.
 pub struct DebugStats<'a> {
   pub fps: f32,
-  pub frame_time: f32,
+  pub frame_time: f32,             // milliseconds, rolling average
   pub draw_calls: u32,
   pub vertex_count: u32,
+  /// Per-pass GPU milliseconds from the previous frame:
+  /// `[shadow, scene, ui, composite]`.
+  pub gpu_pass_ms: &'a [f32; 4],
   pub camera_pos: Vec3,
   pub camera_front: Vec3,
   pub gpu_name: &'a str,
-  /// Human-readable description of the active swapchain output path,
-  /// e.g. "HDR10 PQ (A2B10G10R10_UNORM_PACK32)" or "SDR sRGB (...)".
+  /// "HDR10 PQ (<format>)" or "SDR sRGB (<format>)".
   pub output: &'a str,
   pub camera_speed: &'a mut f32,
   pub camera_sensitivity: &'a mut f32,
@@ -31,63 +35,150 @@ pub struct DebugStats<'a> {
 
 /// Owns the egui context, the winit bridge and the Vulkan renderer.
 pub struct Overlay {
-  /* egui::Context, egui_winit::State, Renderer<DefaultAllocator>,
-     target: RenderTarget, primitives, pixels_per_point,
-     pending_free: Vec<egui::TextureId>,
-     selected_entity, property_search, hierarchy_search,
-     transform_defaults: HashMap<usize, Transform>,
-     material_defaults: HashMap<usize, MaterialDefaults>,
-     save_status: Option<Result<String, String>> */
+  // private: egui, state, renderer, target, primitives, pixels_per_point,
+  //          pending_free, selected_entity, property_search, hierarchy_search,
+  //          transform_defaults, material_defaults, save_status
+}
+
+impl Overlay {
+  pub fn new(context: &Context, window: &Window) -> Result<Self>;
+  pub fn on_window_event(
+    &mut self,
+    window: &Window,
+    event: &petra::winit::event::WindowEvent,
+  ) -> bool;
+  pub fn run(
+    &mut self,
+    context: &Context,
+    window: &Window,
+    stats: DebugStats<'_>,
+    scene: &mut Scene,
+  ) -> Result<()>;
+  pub fn resize(&mut self, width: u32, height: u32) -> Result<()>;
+  /// The sRGB UI texture consumed by the UI composite pass.
+  pub fn ui_view(&self) -> &ImageView;
+  pub fn record_ui(&mut self, command_buffer: &CommandBuffer) -> Result<()>;
 }
 ```
 
-## Lifecycle in a frame (called by `nucleus::draw_frame`)
+`Overlay::new` sizes the target from `Context::swapchain_extent` with format `R8G8B8A8_SRGB` and no depth attachment, then builds the renderer with `Renderer::with_default_allocator` in `RenderMode::DynamicRendering` (colour format `R8G8B8A8_SRGB`, no depth/stencil format) and `Options { in_flight_frames: 2, enable_depth_test: false, enable_depth_write: false, srgb_framebuffer: true }`. `new` returns errors wrapped with `anyhow::Context` messages (`failed to create the overlay target`, `failed to create the egui renderer`).
 
-1. `on_window_event(window, event) -> bool` — forwards winit events to egui; returns whether egui consumed them (consumed events do not reach `petra::Input`).
-2. `run(context, window, stats, scene)`:
-   - Frees textures queued **last** frame (`pending_free`) — by then the frame fence has been waited on. `epaint` panics if unapplied texture deltas are dropped, so the upload/free split is handled explicitly: `set_texture` happens immediately via `renderer.set_texture(queue, command_pool, id, delta)`, frees are deferred until the fence.
-   - `take_egui_input` → `egui.run_ui` (both windows; suppressed entirely when `CONCORDIA_NO_UI` is set) → `handle_platform_output` → `tessellate`.
-3. `resize(width, height)` — resizes the offscreen sRGB target.
-4. `record_ui(command_buffer)` — begins the target's colour-only render pass, sets viewport/scissor, and draws via `renderer.cmd_draw`; the composite pass later samples `ui_view()` (binding 1 of the composite set).
+## Design
 
-## Stats window (`stats_window`, `crates/vigil/src/lib.rs:232-287`)
+### Frame lifecycle (driven by `nucleus::Renderer::draw_frame`)
 
-FPS / frame time / draw calls / vertex count, camera position and front, GPU name and active output path, a logarithmic exposure slider (0.05–4.0), camera speed and sensitivity sliders, and the *Enter Viewing Mode* button (clicking the viewport or the button enters mouse capture; ESC exits).
+1. **`on_window_event(window, event) -> bool`** — forwards the winit event to `egui_winit::State::on_window_event` and returns `consumed`. `nucleus` forwards the event to `petra::Input` only when this is `false`, so a click on the overlay never enters viewing mode.
+2. **`run(context, window, stats, scene)`**:
+   - Frees the textures queued **last** frame (`pending_free` → `renderer.free_texture`) — safe now that the frame fence has been waited on. `epaint` panics if unapplied texture deltas are dropped, so the split is explicit: uploads happen immediately, frees are deferred.
+   - `state.take_egui_input(window)` → `egui.run_ui` → `state.handle_platform_output` → `egui.tessellate`.
+   - Texture `set` deltas are uploaded through `renderer.set_texture(context.graphics_queue(), context.command_pool_raw(), id, &delta)`, i.e. a synchronous queue drain; `free` deltas are queued instead.
+3. **`resize(width, height)`** — resizes the offscreen target; `nucleus` calls it from the swapchain-recreate path and then rewrites the UI descriptor binding.
+4. **`record_ui(command_buffer)`** — dynamic-rendering pass over the target: `begin_rendering` with a transparent clear `[0.0, 0.0, 0.0, 0.0]`, `set_viewport`/`set_scissor` to the target extent, `renderer.cmd_draw` when `primitives` is non-empty, `end_rendering`. The caller (`nucleus`) owns the image-layout transitions into and out of `COLOR_ATTACHMENT_OPTIMAL`. Keeping the last tessellation means a frame that skipped `run` (e.g. `CONCORDIA_NO_UI`) still draws the previous UI instead of blinking off.
 
-## Inspector (`inspector_window`, `crates/vigil/src/lib.rs:289-497`)
+### Stats window (`stats_window`, lines 246–305)
 
-- **Property search** filters both sections and rows (`section_visible` / `visible` helpers).
-- **World Outliner** — recursive tree with visibility toggles (👁/—) and search-filtered collapsing nodes; selection drives the detail panel. Below it, the **Save scene** button (disabled for an empty scene) serializes the runtime graph into a `tabula::SceneDocument` and writes it to `assets/scenes/<name>.scn.ron` with `ron::ser::to_string_pretty`; the result (path or error) is shown next to the button from `save_status`.
-- **Details** for the selected node:
-  - *Animation* — clip dropdown, play/pause, previous/next keyframe (`keyframe_times` collects sorted, de-duplicated times for the actor), time slider, speed and loop controls, key counter.
-  - *Transform* — position/rotation/scale/angular-velocity drag values with per-property reset arrows (defaults captured on first selection in `transform_defaults`).
-  - *Mesh* — vertex/index counts.
-  - *Point Light* — colour picker and intensity drag (0–500).
-  - *Material* — shader dropdown (`pbr`/`unlit`/`skybox`), base colour, opacity (which flips `alpha_mode` between Opaque and Blend), roughness, metallic, alpha mode/cutoff, double-sided, transmission, normal scale, clearcoat + roughness, emissive colour + strength, and a texture table listing resolution or `default` per slot. Material defaults are cached per `Rc` pointer in `material_defaults`. A **Save material** button writes the edited material to `assets/materials/<id>.mat.ron` via `tabula::save_material_file` (creating the directory when missing); unnamed materials fall back to the id `material`.
-- A footer shows the world position from `entity.global_transform` (written back by `Scene::update`).
+Fixed at `(10, 10)`, no title bar, not resizable/collapsible. Rows:
 
-## Saving scenes and materials
+- `Performance` — FPS, frame time (ms), draw calls, vertex count, and one line of per-pass GPU ms: `shadow | scene | ui | comp`. `nucleus` fills these as a rolling frame-time average, the `Renderable` component count, the summed `Mesh::vertex_count`, and the previous frame's timestamp-query results; it quantizes FPS and frame time (to 10 FPS / 0.5 ms) so new glyphs do not churn the font atlas.
+- `Camera` — position (`{:.1}`) and front (`{:.2}`).
+- `Graphics` — GPU name, output path description, and a logarithmic **Exposure** slider over `0.05..=4.0`.
+- `Controls` — **Move Speed** `0.1..=50.0`, **Sensitivity** `0.01..=1.0` (both write through to `vista::Camera`'s public fields).
+- *Enter Viewing Mode (Press ESC to exit)* button when `capture_mouse` is false, otherwise an orange `VIEWING MODE ACTIVE (ESC TO EXIT)` label. The button only sets the flag; `nucleus` applies it with `Input::set_capture`, and `Escape` is intercepted by `nucleus` before the event reaches `petra`.
 
-Both save actions share the `save_status: Option<Result<String, String>>` field on `Overlay`; a green line shows the written path, a red one the error chain.
+### Inspector window (`inspector_window`, lines 307–514)
 
-- `save_scene_now(scene, exposure)` → `scene_document` builds the document: scene name is the constant `Saved Scene` (`scaena` carries none), `scene.exposure` comes from the stats slider, materials are collected once per unique `Rc` (`MaterialCollector`, unnamed materials get `material_<index>` ids, duplicate names get numeric suffixes), and nodes are rebuilt recursively (`node_def`). Transforms are saved in degrees (runtime radians are converted back); identity position/scale/rotation/angular velocity are omitted. Lights are fully reconstructable (`light_def`), cone angles only for spots. Not reconstructable from the scene graph, and therefore not saved: colliders (they live in `physica`), glTF model imports (already expanded into plain nodes), texture paths (not retained at runtime — saved materials carry factors only) and mesh names (every saved mesh references the procedural `cube` primitive). Camera and environment save as placeholder defaults.
-- `save_material_now(material)` writes one material as a standalone `.mat.ron` file (`tabula::save_material_file`), which drops the scene-internal id and lets the file name carry it.
-- File names are produced by `sanitize_file_name` (lowercase, `[a-z0-9-]`, other runs collapse to one `_`); the target directory is created if missing.
+Anchored `RIGHT_TOP` at `(-10, 10)`, default width 390, minimum 330, resizable. Top-down:
 
-## Fonts
+- **DETAILS** header with a `✕` button that clears the selection.
+- **Property search** (`property_search`) — a case-insensitive substring filter checked by `section_visible` (whole section) and `visible` (single row) against a fixed list of section/row labels per block. A matching section name shows all of its rows.
+- **World Outliner** (collapsing, open by default) — its own actor search (`hierarchy_search`) plus a 170 px scroll area. `draw_node` (lines 529–603) walks from every parentless entity, draws a `CollapsingState` header (each node defaults to open) with an `👁`/`—` toggle that flips `entity.visible`, and renders the selected row as `▶ <name>` in blue. Rows are hidden only when neither the node nor any descendant matches the query, so a hit on a child keeps its ancestors visible; `Scene::is_visible` (parent-aware) decides whether a row is drawn weak/italic as hidden.
+- **Save scene** row — enabled only when `!scene.is_empty()`; see below.
+- **Nothing selected** placeholder when the selection is empty or out of range.
+- **Actor card** — `👁`/`—` toggle (`entity.visible`), an editable name field written back to `entity.name`, and the subtitle `Static Mesh Actor` when a mesh is attached, `Actor` otherwise.
+- **Animation**, **Transform**, **Mesh**, **Point Light**, **Material** sections (see below).
+- **Footer** — `World Position (x, y, z)` from `entity.global_transform.w_axis` (written back by `Scene::update`), and a `Deselect` button on the right.
 
-`install_fonts` loads `assets/fonts/JetBrainsMonoNF/JetBrainsMonoNerdFont-Regular.ttf` into both proportional and monospace families if present; failure is silent (fallback fonts are used).
+### Detail sections (`draw_inspector`, lines 804–1016)
+
+| Section | Contents |
+| --- | --- |
+| Transform | Grid of `Position`, `Rotation`, `Scale`, `Angular Velocity`. Rotations/angular velocity are shown in **degrees** and stored in radians (`display_scale = 1°`); drag speeds 0.1 / 1.0 / 0.05 / 5.0, three decimals. |
+| Mesh | Read-only vertex and index count, or `No mesh attached`. Collapsed by default. |
+| Point Light | Header is always *Point Light* — but only shown when the entity has a light. Colour picker (`color_edit_button_rgb`) and intensity `0.0..=500.0` (step 0.5, one decimal). |
+| Material | Full material editor, see below. |
+
+Most editable rows end with a `↺` reset button (`reset_cell`), enabled only when the value differs from its captured default: the first transform seen for that entity index (`transform_defaults`, keyed by `usize`) or the first material state seen for that `Rc` (`material_defaults`, keyed by the pointer address, holding a `MaterialDefaults` snapshot). The light block has no captured defaults, so its two reset buttons are always disabled.
+
+The inspector is deliberately **not** a general scene editor: light `kind`, `range`, `inner_degrees`/`outer_degrees`, `shadow_far` and `cast_shadows` are not editable (they are preserved when saving), node parenting cannot be changed, and there is no physics panel — colliders live in `physica`, outside the scene graph, and are neither shown nor edited here.
+
+### Material editor (`draw_material`, lines 1018–1361)
+
+Borrows the shared `Rc<RefCell<Material>>` mutably for the duration of the block, so edits are immediate. Controls:
+
+- **Shader** dropdown limited to `pbr`, `unlit`, `skybox` (free-form `shader_name` values are displayed but cannot be picked).
+- **Save material** button (see below) and the material name (or `<unnamed>`).
+- **Base Color** RGB picker; **Opacity** `0.0..=1.0` on `base_color[3]`. Dropping opacity below `0.999` switches `alpha_mode` from `Opaque` to `Blend`; raising it back to `1.0` switches `Blend` → `Opaque` only when `transmission <= 0.0`.
+- **Roughness** `0.04..=1.0`, **Metallic** `0.0..=1.0`.
+- **Alpha Mode** combo (`Opaque`/`Mask`/`Blend`); selecting `Blend` on a fully opaque, non-transmissive material also drops alpha to `0.5`.
+- **Alpha Cutoff** `0.0..=1.0`, disabled unless the mode is `Mask`.
+- **Double Sided** checkbox, **Transmission** `0.0..=1.0` (alpha-blended approximation), **Normal Scale** `0.0..=2.0`.
+- **Clearcoat** and **Clearcoat Roughness** `0.0..=1.0`, **Emissive Color**, **Emissive Strength** `0.0..=10.0`.
+- **Textures** table for the five slots (`Albedo`, `Normal`, `Metal/Rough`, `Ambient Occlusion`, `Emissive`): `W×H` in green when a texture is bound, `default` in grey otherwise.
+
+### Animation section (`animation_section`, lines 638–802)
+
+Hidden entirely when `scene.animations` is empty (or filtered out by the property search). The clip combo lists `scene.animations` names; selecting one calls `Scene::play_animation`, which also resets `animation.time` to `0.0` and sets `playing = true`.
+
+Transport row: `⏮` restart (time 0, playing), `⏪`/`⏩` previous/next keyframe (seek and pause, clamped to the first/last), `⏸`/`▶` toggle (restarting from 0 when resuming at the end), then `time / duration s` and `Key n/total`. Below: an unlabelled time slider, `Speed` drag `0.0..=4.0`, a `Loop` checkbox, and `N channels · M on this actor`.
+
+`keyframe_times` (lines 616–636) gathers the times of the channels targeting the selected node — or of *all* channels when the node itself is not animated — sorts them and de-duplicates within `1e-4`.
+
+### Saving
+
+Both buttons share `Overlay::save_status: Option<Result<String, String>>`; `save_status_label` prints the written path in green or the formatted error chain (`{error:#}`) in red. Missing directories are created with `create_dir_all`. Both paths are resolved with `basis::asset`, so a `CONCORDIA_ASSETS_DIR` override (read by `basis`) redirects them along with every other asset lookup.
+
+**Save scene** (`save_scene_now`, lines 1369–1381) builds a `tabula::SceneDocument` from the runtime graph via `scene_document` (1410), writes pretty RON with `tabula::save_file`, and returns the path. The target is `assets/scenes/<sanitized name>.scn.ron`; the runtime scene carries no name, so the document name is the constant `Saved Scene` (line 1365) and the file is always `assets/scenes/saved_scene.scn.ron`. That is **not** the default scene path (`scenes/demo.ron`) — load it explicitly, e.g. `CONCORDIA_SCENE=scenes/saved_scene.scn.ron`. `tabula::parse_file` does not care about the extension, but the shipped scenes are `assets/scenes/*.ron`.
+
+What round-trips and what does not:
+
+- Saved: exposure (from the stats slider), node names, visibility, `cast_shadows`, parent/child nesting, material references, and the light block (`light_def`, lines 1478–1495: kind, colour, intensity, range, `cast_shadows`, `shadow_far`; `inner`/`outer` only for spots).
+- Transforms: identity position/scale/rotation/angular velocity fields are omitted; rotations and angular velocities are converted back to degrees.
+- Materials: one entry per unique `Rc` address (`MaterialCollector`, lines 1529–1547). Unnamed materials get `material_<index>`, name collisions get `_2`, `_3`, … (`unique_material_id`).
+- **Not** saved: colliders (owned by `physica`), glTF model imports (already expanded into plain nodes), texture paths (not retained at runtime), and mesh identity — every saved mesh is written as `primitive: "cube"`. `camera` and `environment` are written as `CameraDef::default()` / `EnvironmentDef::default()`, so they always come back as placeholders.
+
+**Save material** (`save_material_now`, lines 1385–1398) writes one material to `assets/materials/<sanitized id>.mat.ron` through `tabula::save_material_file`; the id is `material.name`, or `material` when unnamed. The standalone file drops the scene-internal id (the file name carries it) and, like the scene save, carries factors only — `*_map` fields are `None`.
+
+`sanitize_file_name` (line 1568) lowercases, keeps `[a-z0-9-]`, collapses everything else into a single `_`, trims leading/trailing `_`, and falls back to `scene` if nothing is left.
+
+### Fonts (`install_fonts`, lines 1641–1677)
+
+Loads `assets/fonts/JetBrainsMonoNF/JetBrainsMonoNerdFont-Regular.ttf` and inserts it at the front of both the proportional and monospace families; a missing file is silently ignored. The font tweak sets `subpixel_binning = false` on every family: binned glyphs cache up to four bitmaps per glyph, and per-frame readouts would churn new bins until egui rebuilt the whole atlas and stalled the queue on a full re-upload. One bitmap per glyph keeps the atlas static.
+
+## Usage
+
+Environment variables read by this crate:
+
+| Variable | Effect |
+| --- | --- |
+| `CONCORDIA_NO_UI` | Re-checked inside every `run`: both windows are skipped (the cleared UI pass is still recorded). `nucleus` also reads it at startup to skip creating the `Overlay` and the UI descriptor set entirely. |
+| `CONCORDIA_NO_INSPECTOR` | Inside `run`: the stats window still draws, the inspector is skipped. |
+
+Typical engine wiring (`nucleus::Renderer`): one `Overlay` stored in `Renderer::overlay`; the target's `ui_view()` is written to binding 0 of a dedicated `ui_set` that reuses the composite set layout; `record_ui` runs right after the shadow passes and before the scene pass; the composite stage then draws the regular tone-map triangle and, when `ui_set` exists, a second fullscreen triangle with the `ui_composite` pipeline into the swapchain with a load op, sampling the sRGB UI target.
 
 ## Interactions
 
-- `machina` — `Context`, `RenderTarget` (sRGB, no depth), `CommandBuffer` for recording, `ImageView` exposure for the composite set.
-- `egui-ash-renderer` — `Renderer::with_default_allocator` created with `RenderMode::RenderPass(target.render_pass())`, `in_flight_frames: 2`, no depth test/write, `srgb_framebuffer: true` (the shader writes linear colour, the hardware encodes).
-- `scaena` — reads/mutates the scene graph directly.
-- `petra` — shares the `winit` re-export for event types.
-- `tabula` — scene/material serialization for the Save scene / Save material buttons.
-- `ron` — pretty RON output behind both save buttons (through `tabula`).
+- `machina` — `Context`, `RenderTarget` (sRGB, no depth), `CommandBuffer` for recording, `ImageView` for the descriptor write.
+- `egui` / `egui-winit` / `egui-ash-renderer` — `Context`, input bridge and renderer described above.
+- `petra` — the `winit` re-export supplies `Window` and `WindowEvent`; the same event stream also feeds `petra::Input`.
+- `scaena` — the overlay reads and mutates `Scene`/`Entity` directly: transforms, `visible`, `name`, `material`, `light`, `animation`, `animations`, `global_transform`.
+- `memoria` — `Material` / `AlphaMode` for the material editor.
+- `tabula` — `SceneDocument`, `NodeDef`, `LightDef`, `MaterialDef` and the two save functions.
+- `basis` — `Vec3`, `asset()` path resolution for the font and both save targets.
 
 ## Constraints
 
-- `#![forbid(unsafe_code)]`; all Vulkan unsafe is inside `egui-ash-renderer` and `machina`.
-- Single-threaded by design (`egui::Context` clones, `Rc` scene access).
+- `#![forbid(unsafe_code)]`; all Vulkan unsafe lives in `egui-ash-renderer` and `machina`.
+- Single-threaded by design: `egui::Context` clones, `Rc<RefCell<Material>>` scene access, `Save` writes on the render thread.
+- Texture uploads drain the graphics queue synchronously, and texture frees must be deferred by exactly one frame; the two cannot be merged into one path without reintroducing either a stall or a panic in `epaint`.
+- The inspector edits the *runtime* graph, not the file: it cannot add/remove nodes, re-parent, choose a light kind, or recover texture paths. Scene saves are lossy in the ways listed above.
+- `ron` is declared in `crates/vigil/Cargo.toml` but nothing in `lib.rs` references it; all RON serialisation goes through `tabula`.

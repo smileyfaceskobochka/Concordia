@@ -105,6 +105,13 @@ pub struct Light {
   /// Far plane of the light's shadow projection for point lights, in world
   /// units.  `0.0` lets the engine pick a default (20 m).
   pub shadow_far: f32,
+  /// Angular size of the emitter in degrees, driving the PCSS penumbra
+  /// (similar-triangle growth of the shadow blur with receiver-blocker
+  /// distance).  `0.0` falls back to the scene default.
+  pub shadow_angular_size: f32,
+  /// Upper bound of the PCSS penumbra radius in world units.  `0.0` falls
+  /// back to the scene default.
+  pub shadow_penumbra_max: f32,
 }
 
 impl Light {
@@ -118,6 +125,8 @@ impl Light {
       outer_degrees: 0.0,
       cast_shadows: true,
       shadow_far: 0.0,
+      shadow_angular_size: 0.0,
+      shadow_penumbra_max: 0.0,
     }
   }
 
@@ -137,6 +146,8 @@ impl Light {
       outer_degrees,
       cast_shadows: true,
       shadow_far: 0.0,
+      shadow_angular_size: 0.0,
+      shadow_penumbra_max: 0.0,
     }
   }
 
@@ -150,6 +161,8 @@ impl Light {
       outer_degrees: 0.0,
       cast_shadows: true,
       shadow_far: 0.0,
+      shadow_angular_size: 0.0,
+      shadow_penumbra_max: 0.0,
     }
   }
 }
@@ -223,6 +236,9 @@ pub struct Entity {
 
   pub mesh: Option<Rc<MeshAsset>>,
   pub material: Option<Rc<RefCell<Material>>>,
+  /// Whether this node's mesh casts shadows.  Meshes that contain their
+  /// scene's light (emitter panels, tubes) set this to false.
+  pub cast_shadows: bool,
 
   /// Optional light executed by the ECS layer.
   pub light: Option<PointLight>,
@@ -305,6 +321,7 @@ impl Scene {
       visible: true,
       mesh: None,
       material: None,
+      cast_shadows: true,
       light: None,
     };
 
@@ -822,6 +839,9 @@ mod tests {
     scene.play_animation(0);
     scene.update(0.5);
     let position = scene.entity(node).unwrap().transform.position;
-    assert!(position.x.abs() < TOLERANCE, "step keeps the first keyframe");
+    assert!(
+      position.x.abs() < TOLERANCE,
+      "step keeps the first keyframe"
+    );
   }
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, bail};
 use ash::vk;
 
-use crate::{Buffer, DescriptorSet, Gpu, Pipeline, TIMEOUT};
+use crate::{Buffer, DescriptorSet, Gpu, Pipeline, QueryPool, TIMEOUT};
 
 /// Result of acquiring a swapchain image.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +66,66 @@ impl CommandBuffer {
     self.raw
   }
 
+  /// Reset every timestamp slot of `pool` (call inside a frame, before the
+  /// first `write_timestamp` of that frame).
+  pub fn reset_query_pool(&self, pool: &QueryPool) {
+    unsafe {
+      self
+        .gpu
+        .device()
+        .cmd_reset_query_pool(self.raw, pool.raw(), 0, pool.count());
+    }
+  }
+
+  /// Record a GPU timestamp at `slot` once `stage` completes.
+  pub fn write_timestamp(&self, pool: &QueryPool, slot: u32, stage: vk::PipelineStageFlags2) {
+    unsafe {
+      self
+        .gpu
+        .device()
+        .cmd_write_timestamp2(self.raw, stage, pool.raw(), slot);
+    }
+  }
+
+  /// Copy an image's first `layers` array layers into a host-visible buffer
+  /// (screenshot/depth readback; the image must be in TRANSFER_SRC_OPTIMAL).
+  /// Layers are packed sequentially, each `extent.width * extent.height * 4`
+  /// bytes.
+  pub fn copy_image_to_buffer(
+    &self,
+    image: vk::Image,
+    buffer: &Buffer,
+    extent: vk::Extent2D,
+    layers: u32,
+    aspect: vk::ImageAspectFlags,
+  ) {
+    let region = vk::BufferImageCopy::default()
+      .buffer_offset(0)
+      .buffer_row_length(0)
+      .buffer_image_height(0)
+      .image_subresource(
+        vk::ImageSubresourceLayers::default()
+          .aspect_mask(aspect)
+          .mip_level(0)
+          .base_array_layer(0)
+          .layer_count(layers),
+      )
+      .image_extent(vk::Extent3D {
+        width: extent.width,
+        height: extent.height,
+        depth: 1,
+      });
+    unsafe {
+      self.gpu.device().cmd_copy_image_to_buffer(
+        self.raw,
+        image,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        buffer.raw(),
+        &[region],
+      );
+    }
+  }
+
   pub fn reset(&self) -> Result<()> {
     unsafe {
       self
@@ -97,25 +157,95 @@ impl CommandBuffer {
   /// Replaces render passes entirely (Vulkan 1.3 `dynamic_rendering`): the
   /// caller transitions the attachment images into their attachment layouts
   /// with `image_barrier2` and back afterwards.
-  pub fn begin_rendering(
+  /// Colour-only pass that keeps the existing contents of `color_view`
+  /// (blended layers drawn over an earlier pass).
+  pub fn begin_rendering_load(&self, color_view: vk::ImageView, extent: vk::Extent2D) {
+    let attachment = vk::RenderingAttachmentInfo::default()
+      .image_view(color_view)
+      .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+      .load_op(vk::AttachmentLoadOp::LOAD)
+      .store_op(vk::AttachmentStoreOp::STORE);
+    self.begin_rendering_attachments(&[attachment], None, 0.0, extent);
+  }
+
+  /// Copy a full image (one mip, all matching aspect) to another image.
+  /// The source must be in TRANSFER_SRC_OPTIMAL, the destination in
+  /// TRANSFER_DST_OPTIMAL.
+  pub fn copy_image(
     &self,
-    color_view: Option<vk::ImageView>,
-    color_clear: [f32; 4],
+    source: vk::Image,
+    destination: vk::Image,
+    extent: vk::Extent2D,
+    aspect: vk::ImageAspectFlags,
+  ) {
+    let region = vk::ImageCopy::default()
+      .src_subresource(
+        vk::ImageSubresourceLayers::default()
+          .aspect_mask(aspect)
+          .mip_level(0)
+          .base_array_layer(0)
+          .layer_count(1),
+      )
+      .src_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+      .dst_subresource(
+        vk::ImageSubresourceLayers::default()
+          .aspect_mask(aspect)
+          .mip_level(0)
+          .base_array_layer(0)
+          .layer_count(1),
+      )
+      .dst_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+      .extent(vk::Extent3D {
+        width: extent.width,
+        height: extent.height,
+        depth: 1,
+      });
+    unsafe {
+      self
+        .gpu
+        .device()
+        .cmd_copy_image(self.raw, source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, destination, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+    }
+  }
+
+  /// Begin dynamic rendering with several colour attachments, each cleared to
+  /// its own value (plus optional depth).  The colour views and clear values
+  /// slices must have the same length.
+  pub fn begin_rendering_multi(
+    &self,
+    color_views: &[vk::ImageView],
+    color_clears: &[[f32; 4]],
     depth_view: Option<vk::ImageView>,
     depth_clear: f32,
     extent: vk::Extent2D,
   ) {
-    let color_attachments = color_view.map(|view| {
-      vk::RenderingAttachmentInfo::default()
-        .image_view(view)
-        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-        .load_op(vk::AttachmentLoadOp::CLEAR)
-        .store_op(vk::AttachmentStoreOp::STORE)
-        .clear_value(vk::ClearValue {
-          color: vk::ClearColorValue { float32: color_clear },
-        })
-    });
+    debug_assert_eq!(color_views.len(), color_clears.len());
+    let color_attachments: Vec<vk::RenderingAttachmentInfo> = color_views
+      .iter()
+      .zip(color_clears.iter())
+      .map(|(view, clear)| {
+        vk::RenderingAttachmentInfo::default()
+          .image_view(*view)
+          .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+          .load_op(vk::AttachmentLoadOp::CLEAR)
+          .store_op(vk::AttachmentStoreOp::STORE)
+          .clear_value(vk::ClearValue {
+            color: vk::ClearColorValue { float32: *clear },
+          })
+      })
+      .collect();
+    self.begin_rendering_attachments(&color_attachments, depth_view, depth_clear, extent);
+  }
 
+  /// The shared core of the `begin_rendering*` family: takes fully described
+  /// colour attachments (each with its own load op) plus an optional depth.
+  fn begin_rendering_attachments(
+    &self,
+    color_attachments: &[vk::RenderingAttachmentInfo],
+    depth_view: Option<vk::ImageView>,
+    depth_clear: f32,
+    extent: vk::Extent2D,
+  ) {
     let depth_attachment = depth_view.map(|view| {
       vk::RenderingAttachmentInfo::default()
         .image_view(view)
@@ -136,16 +266,43 @@ impl CommandBuffer {
         extent,
       })
       .layer_count(1);
-    if let Some(attachments) = color_attachments.as_ref() {
-      rendering_info = rendering_info.color_attachments(std::slice::from_ref(attachments));
+    if !color_attachments.is_empty() {
+      rendering_info = rendering_info.color_attachments(color_attachments);
     }
     if let Some(attachment) = depth_attachment.as_ref() {
       rendering_info = rendering_info.depth_attachment(attachment);
     }
-
     unsafe {
-      self.gpu.device().cmd_begin_rendering(self.raw, &rendering_info);
+      self
+        .gpu
+        .device()
+        .cmd_begin_rendering(self.raw, &rendering_info);
     }
+  }
+
+  pub fn begin_rendering(
+    &self,
+    color_view: Option<vk::ImageView>,
+    color_clear: [f32; 4],
+    depth_view: Option<vk::ImageView>,
+    depth_clear: f32,
+    extent: vk::Extent2D,
+  ) {
+    let color_attachments = color_view
+      .map(|view| {
+        [vk::RenderingAttachmentInfo::default()
+          .image_view(view)
+          .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+          .load_op(vk::AttachmentLoadOp::CLEAR)
+          .store_op(vk::AttachmentStoreOp::STORE)
+          .clear_value(vk::ClearValue {
+            color: vk::ClearColorValue {
+              float32: color_clear,
+            },
+          })]
+      })
+      .unwrap_or_default();
+    self.begin_rendering_attachments(&color_attachments, depth_view, depth_clear, extent);
   }
 
   pub fn end_rendering(&self) {
@@ -168,15 +325,7 @@ impl CommandBuffer {
     aspect: vk::ImageAspectFlags,
   ) {
     self.image_barrier2_layers(
-      image,
-      old_layout,
-      new_layout,
-      1,
-      src_stage,
-      src_access,
-      dst_stage,
-      dst_access,
-      aspect,
+      image, old_layout, new_layout, 1, src_stage, src_access, dst_stage, dst_access, aspect,
     );
   }
 
@@ -212,9 +361,8 @@ impl CommandBuffer {
       .src_access_mask(src_access)
       .dst_stage_mask(dst_stage)
       .dst_access_mask(dst_access);
-    let dependency = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(
-      &barrier,
-    ));
+    let dependency =
+      vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&barrier));
     unsafe {
       self
         .gpu

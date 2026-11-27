@@ -12,52 +12,90 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// One Slang shader source and pipeline stage.
+use shader_slang as slang;
+use slang::Downcast;
+
+/// One shader entry point: a Slang source file, its entry function, the
+/// pipeline stage, and the `.spv` output name under `assets/spv/`.
 struct Shader {
-  name: &'static str,
+  /// Source path relative to `assets/shaders/` (without extension).
+  source: &'static str,
+  entry: &'static str,
   stage: &'static str,
+  /// Output file stem under `assets/spv/`.
+  name: &'static str,
+}
+
+impl Shader {
+  fn output_name(&self) -> String {
+    format!("{}.{}.spv", self.name, self.stage)
+  }
 }
 
 const SHADERS: &[Shader] = &[
   Shader {
-    name: "vert",
+    source: "passes/forward",
+    entry: "main",
     stage: "vertex",
+    name: "forward",
   },
   Shader {
-    name: "frag",
+    source: "passes/forward",
+    entry: "FSMain",
     stage: "fragment",
+    name: "forward",
   },
   Shader {
-    name: "unlit_frag",
+    source: "passes/unlit",
+    entry: "main",
     stage: "fragment",
+    name: "unlit",
   },
   Shader {
-    name: "skybox_vert",
+    source: "passes/sky",
+    entry: "main",
     stage: "vertex",
+    name: "sky",
   },
   Shader {
-    name: "skybox_frag",
+    source: "passes/sky",
+    entry: "FSMain",
     stage: "fragment",
+    name: "sky",
   },
   Shader {
-    name: "composite_vert",
+    source: "fullscreen",
+    entry: "main",
     stage: "vertex",
+    name: "fullscreen",
   },
   Shader {
-    name: "composite_frag",
+    source: "passes/tonemap",
+    entry: "FSMain",
     stage: "fragment",
+    name: "tonemap",
   },
   Shader {
-    name: "shadow_vert",
+    source: "passes/ui_composite",
+    entry: "FSMain",
+    stage: "fragment",
+    name: "ui_composite",
+  },
+  Shader {
+    source: "passes/shadow",
+    entry: "main",
     stage: "vertex",
+    name: "shadow",
   },
   Shader {
-    name: "shadow_frag",
+    source: "passes/shadow",
+    entry: "FSMain",
     stage: "fragment",
+    name: "shadow",
   },
 ];
 
@@ -86,8 +124,9 @@ fn print_help() {
   println!("  cargo run -p xtask -- shaders          Rebuild Slang SPIR-V");
   println!("  cargo run -p xtask -- shaders --check  Verify committed SPIR-V is current");
   println!();
-  println!("Compiler lookup:");
-  println!("  slangc  $SLANGC  (otherwise PATH)");
+  println!("Compiler lookup (`shader-slang` bindings):");
+  println!("  SLANG_DIR            Slang installation (defaults to the bundled tools/slang");
+  println!("                       via .cargo/config.toml; VULKAN_SDK also works)");
 }
 
 fn workspace_root() -> PathBuf {
@@ -100,16 +139,12 @@ fn workspace_root() -> PathBuf {
 
 fn build_shaders() -> Result<(), String> {
   let root = workspace_root();
-  let slang_out = root.join("assets/shaders/compiled/slang");
-  fs::create_dir_all(&slang_out)
-    .map_err(|error| format!("failed to create {slang_out:?}: {error}"))?;
+  let spv_out = root.join("assets/spv");
+  fs::create_dir_all(&spv_out).map_err(|error| format!("failed to create {spv_out:?}: {error}"))?;
 
+  let compiler = Compiler::new(&root)?;
   for shader in SHADERS {
-    compile_slang(
-      &root,
-      shader,
-      &slang_out.join(format!("{}.spv", shader.name)),
-    )?;
+    compiler.compile(&root, shader, &spv_out.join(shader.output_name()))?;
   }
 
   println!("compiled {} Slang shaders", SHADERS.len());
@@ -119,15 +154,15 @@ fn build_shaders() -> Result<(), String> {
 fn check_shaders() -> Result<(), String> {
   let root = workspace_root();
   let temp = env::temp_dir().join(format!("concordia-shaders-{}", std::process::id()));
-  let slang_out = temp.join("slang");
-  fs::create_dir_all(&slang_out)
-    .map_err(|error| format!("failed to create {slang_out:?}: {error}"))?;
+  let spv_out = temp.join("spv");
+  fs::create_dir_all(&spv_out).map_err(|error| format!("failed to create {spv_out:?}: {error}"))?;
 
+  let compiler = Compiler::new(&root)?;
   let mut stale = Vec::new();
   for shader in SHADERS {
-    let out = slang_out.join(format!("{}.spv", shader.name));
-    let committed = root.join(format!("assets/shaders/compiled/slang/{}.spv", shader.name));
-    compile_slang(&root, shader, &out)?;
+    let out = spv_out.join(shader.output_name());
+    let committed = root.join(format!("assets/spv/{}", shader.output_name()));
+    compiler.compile(&root, shader, &out)?;
     let generated = fs::read(&out).map_err(|error| format!("failed to read {out:?}: {error}"))?;
     let current =
       fs::read(&committed).map_err(|error| format!("failed to read {committed:?}: {error}"))?;
@@ -153,56 +188,91 @@ fn check_shaders() -> Result<(), String> {
   }
 }
 
-fn compile_slang(root: &Path, shader: &Shader, output: &Path) -> Result<(), String> {
-  let compiler = find_slangc()?;
-  let shader_dir = root.join("assets/shaders/slang");
-  let source = shader_dir.join(format!("{}.slang", shader.name));
-  let status = Command::new(&compiler)
-    .arg(&source)
-    .arg("-I")
-    .arg(&shader_dir)
-    .args([
-      "-target",
-      "spirv",
-      "-profile",
-      "glsl_450",
-      "-emit-spirv-directly",
-      "-entry",
-      "main",
-      "-stage",
-      shader.stage,
-      "-matrix-layout-column-major",
-      "-o",
-    ])
-    .arg(output)
-    .status()
-    .map_err(|error| format!("failed to run {}: {error}", compiler.display()))?;
-  if status.success() {
-    Ok(())
-  } else {
-    Err(format!(
-      "slangc failed for {} with {status}",
-      source.display()
-    ))
-  }
+/// In-process Slang compiler front end, backed by the `shader-slang` bindings
+/// talking to the bundled `tools/slang` library (see `.cargo/config.toml`).
+/// Equivalent to the previous `slangc -target spirv -profile glsl_450
+/// -emit-spirv-directly -matrix-layout-column-major -I assets/shaders` call.
+struct Compiler {
+  _global_session: slang::GlobalSession,
+  _search_path: CString,
+  session: slang::Session,
 }
 
-/// Resolve `slangc` from `$SLANGC`, `PATH`, or `/tmp/opencode/slang/bin/slangc`.
-fn find_slangc() -> Result<PathBuf, String> {
-  if let Some(path) = env::var_os("SLANGC").filter(|value| !value.is_empty()) {
-    return Ok(PathBuf::from(path));
+impl Compiler {
+  fn new(root: &Path) -> Result<Self, String> {
+    let global_session = slang::GlobalSession::new().ok_or(
+      "failed to create the Slang global session (is SLANG_DIR set to a Slang installation?)",
+    )?;
+
+    let shader_dir = root.join("assets/shaders");
+    let search_path = CString::new(
+      shader_dir
+        .to_str()
+        .ok_or("shader directory path is not valid UTF-8")?,
+    )
+    .map_err(|error| format!("shader directory path: {error}"))?;
+    let search_paths = [search_path.as_ptr()];
+
+    let target_desc = slang::TargetDesc::default()
+      .format(slang::CompileTarget::Spirv)
+      .profile(global_session.find_profile("glsl_450"));
+
+    let session_options = slang::CompilerOptions::default()
+      .emit_spirv_directly(true)
+      .matrix_layout_column(true);
+
+    let targets = [target_desc];
+    let session_desc = slang::SessionDesc::default()
+      .targets(&targets)
+      .search_paths(&search_paths)
+      .options(&session_options);
+
+    let session = global_session
+      .create_session(&session_desc)
+      .ok_or("failed to create the Slang compile session")?;
+
+    Ok(Self {
+      _global_session: global_session,
+      _search_path: search_path,
+      session,
+    })
   }
 
-  if let Ok(output) = Command::new("slangc").arg("-v").output()
-    && output.status.success()
-  {
-    return Ok(PathBuf::from("slangc"));
-  }
+  fn compile(&self, root: &Path, shader: &Shader, output: &Path) -> Result<(), String> {
+    let module_name = format!("{}.slang", shader.source);
+    let load = |error: slang::Error| {
+      format!(
+        "failed to load {} ({}): {error}",
+        root.join("assets/shaders").join(&module_name).display(),
+        shader.stage
+      )
+    };
+    let module = self.session.load_module(&module_name).map_err(load)?;
+    let entry_point = module
+      .find_entry_point_by_name(shader.entry)
+      .ok_or_else(|| format!("entry point `{}` not found in {module_name}", shader.entry))?;
 
-  let fallback = PathBuf::from("/tmp/opencode/slang/bin/slangc");
-  if fallback.is_file() {
-    return Ok(fallback);
-  }
+    let program = self
+      .session
+      .create_composite_component_type(&[module.downcast().clone(), entry_point.downcast().clone()])
+      .map_err(|error| {
+        format!(
+          "failed to assemble {module_name} ({}): {error}",
+          shader.stage
+        )
+      })?;
+    let linked = program
+      .link()
+      .map_err(|error| format!("failed to link {module_name} ({}): {error}", shader.stage))?;
 
-  Err("could not find `slangc` in PATH; set $SLANGC to a compiler path".to_string())
+    let code = linked.entry_point_code(0, 0).map_err(|error| {
+      format!(
+        "failed to compile {module_name} ({}): {error}",
+        shader.stage
+      )
+    })?;
+    fs::write(output, code.as_slice())
+      .map_err(|error| format!("failed to write {output:?}: {error}"))?;
+    Ok(())
+  }
 }
