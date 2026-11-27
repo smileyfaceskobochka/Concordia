@@ -233,7 +233,7 @@ Resolves the pipeline with `registry.get_variant(shader_name, is_transparent, do
 | 16 | `view: [[f32; 4]; 4]` | Camera view. |
 | 80 | `proj: [[f32; 4]; 4]` | Camera projection (column-major). |
 | 144 | `exposure: f32` | Tone-mapping exposure. |
-| 148 | `gamma: f32` | `2.2`. |
+| 148 | `fxaa_enabled: f32` | `0` disables FXAA; `1` enables it. |
 | 152 | `output_mode: f32` | 0 = linear for an sRGB swapchain, 1 = PQ for HDR10. |
 | 156 | `ibl_scale: f32` | Specular IBL multiplier (0 for enclosed scenes). |
 | 160 | `irradiance_sh: [[f32; 4]; 9]` | Diffuse SH9, already divided by π. |
@@ -299,6 +299,7 @@ Only the variables actually read by this crate:
 | --- | --- | --- |
 | `CONCORDIA_SCENE` | `renderer.rs:265` | Scene path relative to `assets/`; empty/unset falls back to `scenes/demo.ron`, then the built-in demo. |
 | `CONCORDIA_HDRI` | `renderer.rs:477` | HDRI path relative to `assets/`; default `images/skybox/hdri/kloofendal_48d_partly_cloudy_puresky_4k.hdr`. Only read when the scene needs the environment. |
+| `CONCORDIA_FXAA=1` | `main.rs` | Enable the optional FXAA pass in the final tone-map composite; disabled by default. |
 | `CONCORDIA_NO_UI` | `renderer.rs:359` | Skips overlay creation entirely: no UI set, no UI pass, no UI composite. |
 | `CONCORDIA_AUTO_CAM` | `renderer.rs:734` | **Diagnostic**: presence orbits the camera between the default view and the lamp corner on an 8 s cycle. |
 | `CONCORDIA_SHOT` | `capture.rs:49` | **Diagnostic**: PNG path for a swapchain screenshot. |

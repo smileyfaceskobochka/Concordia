@@ -61,6 +61,7 @@ Environment variables:
 | `CONCORDIA_SCENE` | Path (relative to `assets/`) of a RON scene file; unset runs the built-in demo. |
 | `CONCORDIA_HDR=1` | Request the HDR10 PQ swapchain instead of SDR sRGB. |
 | `CONCORDIA_HDRI` | Override the HDRI path used for the skybox and IBL. |
+| `CONCORDIA_FXAA=1` | Enable the optional FXAA post-process (off by default for sharpness and speed). |
 | `CONCORDIA_ASSETS_DIR` | Override the asset directory (defaults to the repo's `assets/`). |
 | `CONCORDIA_NO_UI` | Hide the egui overlay. |
 | `CONCORDIA_NO_INSPECTOR` | Keep the stats window but hide the scene inspector. |

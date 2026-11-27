@@ -13,7 +13,7 @@ public struct GlobalUBO {
   public float4x4 view;
   public float4x4 proj;
   public float exposure;
-  public float gamma;
+  public float fxaaEnabled;
   /// 0 = linear output for an sRGB swapchain, 1 = PQ (ST 2084) output.
   public float outputMode;
   public float iblScale;   // scales the specular image-based lighting

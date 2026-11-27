@@ -146,6 +146,8 @@ struct Engine {
   minimized: bool,
   /// Tone-mapping exposure applied to the HDR render before ACES.
   exposure: f32,
+  /// Optional post-process antialiasing; disabled by default for sharpness and speed.
+  fxaa_enabled: bool,
   /// Scales the specular IBL contribution (0 disables indoor reflections).
   ibl_scale: f32,
   /// Scene-default PCSS emitter size (degrees) for punctual lights whose
@@ -219,6 +221,7 @@ impl Engine {
       needs_resize: false,
       minimized: false,
       exposure: 1.0,
+      fxaa_enabled: std::env::var("CONCORDIA_FXAA").is_ok_and(|value| value == "1"),
       ibl_scale: 1.0,
       light_angle_default: 5.0,
       light_penumbra_default: 1.0,

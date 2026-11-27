@@ -66,7 +66,8 @@ pub(crate) struct GlobalUniforms {
   pub(crate) view: [[f32; 4]; 4],
   pub(crate) proj: [[f32; 4]; 4],
   pub(crate) exposure: f32,
-  pub(crate) gamma: f32,
+  /// 0 = direct tone map, 1 = apply FXAA before output encoding.
+  pub(crate) fxaa_enabled: f32,
   /// 0 = linear output for an sRGB swapchain, 1 = PQ for HDR10.
   pub(crate) output_mode: f32,
   /// Multiplies the specular image-based lighting.  Enclosed scenes such as
@@ -164,7 +165,7 @@ mod tests {
     assert_eq!(std::mem::offset_of!(GlobalUniforms, view), 16);
     assert_eq!(std::mem::offset_of!(GlobalUniforms, proj), 80);
     assert_eq!(std::mem::offset_of!(GlobalUniforms, exposure), 144);
-    assert_eq!(std::mem::offset_of!(GlobalUniforms, gamma), 148);
+    assert_eq!(std::mem::offset_of!(GlobalUniforms, fxaa_enabled), 148);
     assert_eq!(std::mem::offset_of!(GlobalUniforms, output_mode), 152);
     assert_eq!(std::mem::offset_of!(GlobalUniforms, ibl_scale), 156);
     assert_eq!(std::mem::offset_of!(GlobalUniforms, irradiance_sh), 160);

@@ -2,9 +2,9 @@
 
 ## Current: FXAA
 
-The fullscreen composite runs a conservative FXAA pass in `assets/shaders/passes/tonemap.slang`. It samples the HDR scene, applies exposure and ACES to the neighborhood, detects local luminance edges, estimates an edge direction, and blends along that direction. SDR sRGB or HDR10 PQ encoding happens after filtering.
+The fullscreen composite runs a conservative FXAA pass in `assets/shaders/passes/tonemap.slang`. It samples the HDR scene, applies exposure and ACES to a five-tap luminance cross, and exits early unless local contrast exceeds both an absolute and a relative threshold. Accepted edges get two additional color taps across the estimated edge normal; the blend is capped at 35%. SDR sRGB or HDR10 PQ encoding happens after filtering.
 
-This placement keeps the algorithm in display-referred linear color, gives it access to the resolved scene image without another render target, and keeps egui crisp because the UI is composited afterward. FXAA is a post-process: it reduces visible geometric edge aliasing, but does not increase sample coverage for subpixel geometry and can soften high-contrast detail. It is always enabled and currently has no scene or runtime toggle.
+This placement keeps the algorithm in display-referred linear color, gives it access to the resolved scene image without another render target, and keeps egui crisp because the UI is composited afterward. FXAA is disabled by default because it trades sharpness and extra texture reads for edge smoothing. Set `CONCORDIA_FXAA=1` to enable it. When enabled, most pixels take five scene samples; only high-contrast edge pixels take seven. The higher thresholds and blend cap trade some antialiasing strength for sharper detail. FXAA remains a post-process: it does not increase sample coverage for subpixel geometry.
 
 Rebuild and verify the embedded shader with:
 
